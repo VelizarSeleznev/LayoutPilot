@@ -7,6 +7,9 @@ import OSLog
 /// copied onto a utility queue, encoded there, and flushed in small batches. This trace has
 /// no remote callback and is intentionally separate from `SmartInputEventLog`, whose events
 /// may be sent as anonymous usage statistics when the user enables that setting.
+///
+/// The trace contains typed text, so it is kept only for `maxAge`: the live file is rotated
+/// every `maxAge / archiveCount`, and archives last written more than `maxAge` ago are deleted.
 public final class SmartInputTraceLog: @unchecked Sendable {
     public static let shared = SmartInputTraceLog()
 
@@ -22,6 +25,9 @@ public final class SmartInputTraceLog: @unchecked Sendable {
     private let flushDelay: TimeInterval
     private let flushThresholdBytes: Int
     private let isEnabled: Bool
+    private let maxAge: TimeInterval?
+    private let now: () -> Date
+    private let pruneInterval: TimeInterval = 60
     private let logger = Logger(
         subsystem: "com.velizard.LayoutPilot",
         category: "SmartInputTrace"
@@ -34,6 +40,8 @@ public final class SmartInputTraceLog: @unchecked Sendable {
     private var flushScheduled = false
     private var fileHandle: FileHandle?
     private var currentFileSize: UInt64 = 0
+    private var currentFileCreatedAt: Date?
+    private var lastPrunedAt: Date?
 
     public init(
         fileURL: URL? = nil,
@@ -41,7 +49,9 @@ public final class SmartInputTraceLog: @unchecked Sendable {
         archiveCount: Int = 4,
         flushDelay: TimeInterval = 0.1,
         flushThresholdBytes: Int = 64 * 1024,
-        isEnabled: Bool? = nil
+        isEnabled: Bool? = nil,
+        maxAge: TimeInterval? = 24 * 60 * 60,
+        now: @escaping () -> Date = Date.init
     ) {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -52,6 +62,8 @@ public final class SmartInputTraceLog: @unchecked Sendable {
         self.archiveCount = max(0, archiveCount)
         self.flushDelay = max(0, flushDelay)
         self.flushThresholdBytes = max(1, flushThresholdBytes)
+        self.maxAge = maxAge.map { max(1, $0) }
+        self.now = now
         self.isEnabled = isEnabled ?? (
             fileURL != nil || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
         )
@@ -112,10 +124,11 @@ public final class SmartInputTraceLog: @unchecked Sendable {
             if fileHandle == nil {
                 try openFileLocked(at: url)
             }
-            if currentFileSize + UInt64(pending.count) > maxLogSizeBytes {
+            if currentFileSize + UInt64(pending.count) > maxLogSizeBytes || isCurrentFileExpiredLocked() {
                 try rotateLocked(at: url)
                 try openFileLocked(at: url)
             }
+            pruneExpiredArchivesIfNeededLocked(at: url)
             guard let fileHandle else { return }
             try fileHandle.write(contentsOf: pending)
             currentFileSize += UInt64(pending.count)
@@ -135,7 +148,8 @@ public final class SmartInputTraceLog: @unchecked Sendable {
             at: url.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
-        if !FileManager.default.fileExists(atPath: url.path) {
+        let createdNow = !FileManager.default.fileExists(atPath: url.path)
+        if createdNow {
             _ = FileManager.default.createFile(atPath: url.path, contents: nil)
         }
         try FileManager.default.setAttributes(
@@ -144,14 +158,49 @@ public final class SmartInputTraceLog: @unchecked Sendable {
         )
         let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
         currentFileSize = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
+        currentFileCreatedAt = createdNow ? now() : ((attributes[.creationDate] as? Date) ?? now())
         fileHandle = try FileHandle(forWritingTo: url)
         try fileHandle?.seekToEnd()
+    }
+
+    /// Rotating the live file on a schedule keeps whole-file pruning precise: with the
+    /// default 24 h / 4 archives, nothing older than about 30 h is ever on disk.
+    private var rotationInterval: TimeInterval? {
+        guard let maxAge else { return nil }
+        return maxAge / Double(max(1, archiveCount))
+    }
+
+    private func isCurrentFileExpiredLocked() -> Bool {
+        guard let rotationInterval, let currentFileCreatedAt, currentFileSize > 0 else { return false }
+        return now().timeIntervalSince(currentFileCreatedAt) >= rotationInterval
+    }
+
+    private func pruneExpiredArchivesIfNeededLocked(at url: URL) {
+        guard let maxAge else { return }
+        let currentTime = now()
+        if let lastPrunedAt, currentTime.timeIntervalSince(lastPrunedAt) < pruneInterval {
+            return
+        }
+        lastPrunedAt = currentTime
+
+        let fileManager = FileManager.default
+        let cutoff = currentTime.addingTimeInterval(-maxAge)
+        // Also sweeps archives left behind by an older, larger archiveCount.
+        for index in 1...max(1, archiveCount + 8) {
+            let archive = archiveURL(for: url, index: index)
+            guard let attributes = try? fileManager.attributesOfItem(atPath: archive.path) else { continue }
+            let modifiedAt = (attributes[.modificationDate] as? Date) ?? .distantPast
+            if index > archiveCount || modifiedAt < cutoff {
+                try? fileManager.removeItem(at: archive)
+            }
+        }
     }
 
     private func rotateLocked(at url: URL) throws {
         try? fileHandle?.close()
         fileHandle = nil
         currentFileSize = 0
+        currentFileCreatedAt = nil
 
         guard archiveCount > 0 else {
             try Data().write(to: url, options: [.atomic])

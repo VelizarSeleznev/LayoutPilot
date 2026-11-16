@@ -2548,6 +2548,60 @@ final class LayoutPilotCoreTests: XCTestCase {
         XCTAssertEqual(permissions.intValue & 0o777, 0o600)
     }
 
+    func testDetailedSmartInputTraceRotatesAndPrunesByAge() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let fileURL = directory.appendingPathComponent("trace.jsonl")
+        let archive1 = directory.appendingPathComponent("trace.jsonl.1")
+        let archive2 = directory.appendingPathComponent("trace.jsonl.2")
+        let staleArchive = directory.appendingPathComponent("trace.jsonl.5")
+        var clock = Date()
+        let trace = SmartInputTraceLog(
+            fileURL: fileURL,
+            maxLogSizeBytes: 1024 * 1024,
+            archiveCount: 2,
+            flushDelay: 60,
+            isEnabled: true,
+            maxAge: 4 * 60 * 60,
+            now: { clock }
+        )
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Data("old\n".utf8).write(to: staleArchive)
+
+        func write(_ sequence: UInt64) throws {
+            trace.record(.init(sequence: sequence, phase: "event_received", text: "x"))
+            trace.flushSynchronously()
+            // Keep file timestamps on the injected clock, as they would be in real time.
+            try FileManager.default.setAttributes([.modificationDate: clock], ofItemAtPath: fileURL.path)
+        }
+
+        try write(1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staleArchive.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: archive1.path))
+
+        // Rotation interval is maxAge / archiveCount = 2 h.
+        clock = clock.addingTimeInterval(2 * 60 * 60 + 1)
+        try write(2)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: archive1.path))
+
+        // Second rotation: the first file, last written more than maxAge ago, is pruned
+        // as soon as it is shifted out; the newer archive stays.
+        clock = clock.addingTimeInterval(2 * 60 * 60 + 1)
+        try write(3)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: archive2.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: archive1.path))
+
+        // Pruning also runs without rotation, at most once per minute.
+        try FileManager.default.setAttributes(
+            [.modificationDate: clock.addingTimeInterval(-5 * 60 * 60)],
+            ofItemAtPath: archive1.path
+        )
+        clock = clock.addingTimeInterval(61)
+        try write(4)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: archive1.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+    }
+
     func testDetailedTraceRedactsTextUntilAccessibilityConfirmsPlainTextField() {
         let service = SmartInputService.shared
         let base = SmartInputService.InputContextSnapshot(
