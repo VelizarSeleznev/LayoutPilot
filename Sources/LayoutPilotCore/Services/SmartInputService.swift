@@ -629,6 +629,7 @@ public final class SmartInputService: @unchecked Sendable {
     private var _cachedEnglishLayoutID: String?
     private var _cachedRussianLayoutID: String?
     private var _inputContext = InputContextSnapshot()
+    private var _lastInputSourceCacheChange = Date.distantPast
     private var keyboardTextMaps: [String: KeyboardEventTextMap] = [:]
 
     private var cachedEnglishLayoutID: String? {
@@ -868,6 +869,7 @@ public final class SmartInputService: @unchecked Sendable {
         _cachedRussianLayoutID = russian
         _inputContext.inputSourceID = currentSourceID
         _inputContext.keyboardTextMap = textMap
+        _lastInputSourceCacheChange = Date()
         lock.unlock()
         recordTraceState(
             "layout_cache_refresh",
@@ -888,6 +890,7 @@ public final class SmartInputService: @unchecked Sendable {
         lock.lock()
         _inputContext.inputSourceID = currentSourceID
         _inputContext.keyboardTextMap = textMap
+        _lastInputSourceCacheChange = Date()
         lock.unlock()
         recordTraceState(
             "selected_input_source_notification",
@@ -896,6 +899,54 @@ public final class SmartInputService: @unchecked Sendable {
                 "currentSource": currentSourceID ?? "nil",
             ]
         )
+        // TIS can report a stale source right after a programmatic switch. Read it
+        // once more after the switch settles so a late value does not stick.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            self?.reverifyCurrentInputSource()
+        }
+    }
+
+    private func reverifyCurrentInputSource() {
+        precondition(Thread.isMainThread)
+        guard let currentSourceID = currentInputSourceIDOnMainThread(),
+              currentSourceID != inputContextSnapshot().inputSourceID else {
+            return
+        }
+        updateCachedInputSourceID(currentSourceID, reason: "layout_cache_reverified")
+    }
+
+    private func secondsSinceInputSourceCacheChange() -> TimeInterval {
+        lock.lock(); defer { lock.unlock() }
+        return Date().timeIntervalSince(_lastInputSourceCacheChange)
+    }
+
+    enum LetterScript: Equatable { case latin, cyrillic }
+
+    /// Hardware keys are translated through the cached layout because raw Unicode
+    /// can lag right after a confirmed switch. Once the cache has been stable for a
+    /// while, a letter whose raw script disagrees with the mapped one means the cache
+    /// itself is stale, so the raw text wins.
+    static func staleLayoutCacheScript(
+        rawText: String?,
+        mappedText: String?,
+        secondsSinceCacheChange: TimeInterval
+    ) -> LetterScript? {
+        guard secondsSinceCacheChange > 0.5,
+              let rawText, let mappedText,
+              rawText.count == 1, mappedText.count == 1,
+              let rawScript = letterScript(rawText),
+              let mappedScript = letterScript(mappedText),
+              rawScript != mappedScript else {
+            return nil
+        }
+        return rawScript
+    }
+
+    private static func letterScript(_ text: String) -> LetterScript? {
+        guard let scalar = text.unicodeScalars.first, text.unicodeScalars.count == 1 else { return nil }
+        if (0x0400...0x04FF).contains(scalar.value) { return .cyrillic }
+        if scalar.isASCII, CharacterSet.letters.contains(scalar) { return .latin }
+        return nil
     }
 
     private func inputContextSnapshot() -> InputContextSnapshot {
@@ -1386,7 +1437,7 @@ public final class SmartInputService: @unchecked Sendable {
 
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
         let flags = event.flags
-        let inputContext = inputContextSnapshot()
+        var inputContext = inputContextSnapshot()
         let activeBundleID = inputContext.bundleID
 
         if keyCode == 9, flags.contains(.maskCommand), inputContext.agentPaneID != nil,
@@ -1645,9 +1696,25 @@ public final class SmartInputService: @unchecked Sendable {
         let rawText = eventText(event)
         // Preserve explicitly injected Unicode (accessibility tools, dictation, etc.).
         let isHardwareKey = event.getIntegerValueField(.eventSourceUnixProcessID) == 0
-        let mappedText = isHardwareKey ? (inputContext.keyboardTextMap?.text(
+        var mappedText = isHardwareKey ? (inputContext.keyboardTextMap?.text(
             keyCode: keyCode, flags: flags, fallback: rawText
         ) ?? rawText) : rawText
+        if isHardwareKey,
+           let rawScript = Self.staleLayoutCacheScript(
+               rawText: rawText,
+               mappedText: mappedText,
+               secondsSinceCacheChange: secondsSinceInputSourceCacheChange()
+           ) {
+            let (englishLayoutID, russianLayoutID) = findLayouts()
+            if let correctedID = rawScript == .latin ? englishLayoutID : russianLayoutID {
+                updateCachedInputSourceID(
+                    correctedID,
+                    reason: "raw_text_script_overrode_stale_layout_cache"
+                )
+                inputContext = inputContextSnapshot()
+            }
+            mappedText = rawText
+        }
         guard let text = mappedText, text.count == 1 else {
             traceDecision = "missing_or_multi_character_event_text"
             deactivateLastReplacement()
@@ -2214,6 +2281,7 @@ public final class SmartInputService: @unchecked Sendable {
         lock.lock()
         _inputContext.inputSourceID = sourceID
         _inputContext.keyboardTextMap = keyboardTextMaps[sourceID]
+        _lastInputSourceCacheChange = Date()
         lock.unlock()
         recordTraceState(
             reason,
@@ -3018,6 +3086,7 @@ public final class SmartInputService: @unchecked Sendable {
         "A": "Ф", "S": "Ы", "D": "В", "F": "А", "G": "П", "H": "Р", "J": "О", "K": "Л", "L": "Д", ":": "Ж", "\"": "Э",
         "Z": "Я", "X": "Ч", "C": "С", "V": "М", "B": "И", "N": "Т", "M": "Ь", "<": "Б", ">": "Ю", "?": ",",
         "`": "ё", "~": "Ё",
+        "@": "\"", "#": "№", "$": ";", "^": ":", "&": "?",
     ]
 
     private static let usKeysProducingRussianLetters = Set<Character>([
