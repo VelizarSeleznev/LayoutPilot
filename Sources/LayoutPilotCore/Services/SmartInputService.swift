@@ -18,6 +18,10 @@ public final class SmartInputService: @unchecked Sendable {
     public var onDictationCommand: (@Sendable (DictationCommand) -> Void)?
 
     private let magicEventTag: Int64 = 0x44414E495348 // "DANISH"
+    /// A real key event re-posted behind a running replay; it already went through the logic.
+    private let deferredRealEventTag: Int64 = 0x4445464552 // "DEFER"
+    /// Longest time a replay may hold real keys behind it.
+    private static let replayDeferralTimeout: TimeInterval = 0.5
     private let globeKeyCode: Int64 = 63
     private static let eventTapWatchdogInterval: TimeInterval = 5.0
     /// macOS disables a tap after roughly a second without an answer; act a little later.
@@ -630,6 +634,9 @@ public final class SmartInputService: @unchecked Sendable {
     private var _cachedRussianLayoutID: String?
     private var _inputContext = InputContextSnapshot()
     private var _lastInputSourceCacheChange = Date.distantPast
+    private var _lastStaleCacheReverify = Date.distantPast
+    private var _pendingSyntheticKeyDowns = 0
+    private var _lastSyntheticPostAt = Date.distantPast
     private var keyboardTextMaps: [String: KeyboardEventTextMap] = [:]
 
     private var cachedEnglishLayoutID: String? {
@@ -915,6 +922,58 @@ public final class SmartInputService: @unchecked Sendable {
         updateCachedInputSourceID(currentSourceID, reason: "layout_cache_reverified")
     }
 
+    private func requestStaleCacheReverify() {
+        lock.lock()
+        let now = Date()
+        guard now.timeIntervalSince(_lastStaleCacheReverify) > 1 else {
+            lock.unlock()
+            return
+        }
+        _lastStaleCacheReverify = now
+        lock.unlock()
+        DispatchQueue.main.async { [weak self] in
+            self?.reverifyCurrentInputSource()
+        }
+    }
+
+    private func noteSyntheticKeyDownPosted() {
+        lock.lock()
+        _pendingSyntheticKeyDowns += 1
+        _lastSyntheticPostAt = Date()
+        lock.unlock()
+    }
+
+    private func noteSyntheticKeyDownDelivered() {
+        lock.lock()
+        _pendingSyntheticKeyDowns = max(0, _pendingSyntheticKeyDowns - 1)
+        lock.unlock()
+    }
+
+    private func isReplayInFlight() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard _pendingSyntheticKeyDowns > 0 else { return false }
+        if Date().timeIntervalSince(_lastSyntheticPostAt) > Self.replayDeferralTimeout {
+            _pendingSyntheticKeyDowns = 0
+            return false
+        }
+        return true
+    }
+
+    /// A word replay posts backspaces and text into the same queue as the keyboard.
+    /// A real key typed meanwhile would land between them (a space eaten by a
+    /// backspace, a letter left behind), so re-post it behind the replay.
+    fileprivate func deferBehindReplayIfNeeded(_ event: CGEvent) -> Unmanaged<CGEvent>? {
+        let tag = event.getIntegerValueField(.eventSourceUserData)
+        guard tag != magicEventTag, tag != deferredRealEventTag,
+              isReplayInFlight(),
+              let copy = event.copy() else {
+            return Unmanaged.passUnretained(event)
+        }
+        copy.setIntegerValueField(.eventSourceUserData, value: deferredRealEventTag)
+        copy.post(tap: .cghidEventTap)
+        return nil
+    }
+
     private func secondsSinceInputSourceCacheChange() -> TimeInterval {
         lock.lock(); defer { lock.unlock() }
         return Date().timeIntervalSince(_lastInputSourceCacheChange)
@@ -1130,12 +1189,22 @@ public final class SmartInputService: @unchecked Sendable {
                 let service = Unmanaged<SmartInputService>.fromOpaque(refcon).takeUnretainedValue()
                 service.eventTapCallbackStarted()
                 defer { service.eventTapCallbackFinished() }
-                return service.handleEvent(type: type, event: event)
+                if type == .keyUp {
+                    return service.deferBehindReplayIfNeeded(event)
+                }
+                guard let result = service.handleEvent(type: type, event: event) else {
+                    return nil
+                }
+                if type == .keyDown {
+                    return service.deferBehindReplayIfNeeded(result.takeUnretainedValue())
+                }
+                return result
             }
 
             let selfOpaque = Unmanaged.passUnretained(self).toOpaque()
 
             let eventMask = CGEventMask(1 << CGEventType.keyDown.rawValue)
+                | CGEventMask(1 << CGEventType.keyUp.rawValue)
                 | CGEventMask(1 << CGEventType.flagsChanged.rawValue)
             guard let tap = CGEvent.tapCreate(
                 tap: .cgSessionEventTap,
@@ -1421,8 +1490,13 @@ public final class SmartInputService: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
         
+        if event.getIntegerValueField(.eventSourceUserData) == deferredRealEventTag {
+            traceDecision = "pass_deferred_real_event"
+            return Unmanaged.passUnretained(event)
+        }
         if event.getIntegerValueField(.eventSourceUserData) == magicEventTag {
             traceDecision = "pass_synthetic_layoutpilot_event"
+            noteSyntheticKeyDownDelivered()
             // A replacement changes the prompt's length by an amount the tracker does not follow.
             if let paneID = traceContext.agentPaneID {
                 lock.lock()
@@ -1437,7 +1511,7 @@ public final class SmartInputService: @unchecked Sendable {
 
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
         let flags = event.flags
-        var inputContext = inputContextSnapshot()
+        let inputContext = inputContextSnapshot()
         let activeBundleID = inputContext.bundleID
 
         if keyCode == 9, flags.contains(.maskCommand), inputContext.agentPaneID != nil,
@@ -1696,24 +1770,18 @@ public final class SmartInputService: @unchecked Sendable {
         let rawText = eventText(event)
         // Preserve explicitly injected Unicode (accessibility tools, dictation, etc.).
         let isHardwareKey = event.getIntegerValueField(.eventSourceUnixProcessID) == 0
-        var mappedText = isHardwareKey ? (inputContext.keyboardTextMap?.text(
+        let mappedText = isHardwareKey ? (inputContext.keyboardTextMap?.text(
             keyCode: keyCode, flags: flags, fallback: rawText
         ) ?? rawText) : rawText
         if isHardwareKey,
-           let rawScript = Self.staleLayoutCacheScript(
+           Self.staleLayoutCacheScript(
                rawText: rawText,
                mappedText: mappedText,
                secondsSinceCacheChange: secondsSinceInputSourceCacheChange()
-           ) {
-            let (englishLayoutID, russianLayoutID) = findLayouts()
-            if let correctedID = rawScript == .latin ? englishLayoutID : russianLayoutID {
-                updateCachedInputSourceID(
-                    correctedID,
-                    reason: "raw_text_script_overrode_stale_layout_cache"
-                )
-                inputContext = inputContextSnapshot()
-            }
-            mappedText = rawText
+           ) != nil {
+            // Raw Unicode in the tap often keeps the previous layout for seconds after a
+            // switch, so it cannot overrule the cache. Ask TIS again instead.
+            requestStaleCacheReverify()
         }
         guard let text = mappedText, text.count == 1 else {
             traceDecision = "missing_or_multi_character_event_text"
@@ -3034,6 +3102,7 @@ public final class SmartInputService: @unchecked Sendable {
         let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false)
         down?.setIntegerValueField(.eventSourceUserData, value: magicEventTag)
         up?.setIntegerValueField(.eventSourceUserData, value: magicEventTag)
+        if down != nil { noteSyntheticKeyDownPosted() }
         down?.post(tap: .cghidEventTap)
         usleep(3000)
         up?.post(tap: .cghidEventTap)
@@ -3052,6 +3121,7 @@ public final class SmartInputService: @unchecked Sendable {
         up?.setIntegerValueField(.eventSourceUserData, value: magicEventTag)
         down?.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
         up?.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
+        if down != nil { noteSyntheticKeyDownPosted() }
         down?.post(tap: .cghidEventTap)
         usleep(3000)
         up?.post(tap: .cghidEventTap)
