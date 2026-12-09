@@ -1122,6 +1122,13 @@ public final class SmartInputService: @unchecked Sendable {
             kAXFocusedWindowChangedNotification as CFString,
             refcon
         )
+        // A browser tab switch (Ctrl+Tab) moves no AX focus, but the window title follows the tab.
+        _ = AXObserverAddNotification(
+            observer,
+            appElement,
+            kAXTitleChangedNotification as CFString,
+            refcon
+        )
         guard focusResult == .success || windowResult == .success else { return }
 
         focusObserver = observer
