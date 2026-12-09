@@ -1149,11 +1149,19 @@ public final class SmartInputService: @unchecked Sendable {
             let kind = AXFocusInspector.focusedElementKind(expectedPID: expectedPID)
             let excluded = Self.isExcludedWindowTitle(Self.focusedWindowTitle(pid: expectedPID))
             self.lock.lock()
+            var entered = false
             if self._inputContext.processIdentifier == expectedPID {
+                entered = excluded && !self._inputContext.windowExcludesSmartInput
                 self._inputContext.focusedElementKind = kind
                 self._inputContext.windowExcludesSmartInput = excluded
             }
             self.lock.unlock()
+            // Regn is typed in Latin letters: switch to English once on entering its window,
+            // and leave a layout the user picks while inside it alone.
+            if entered {
+                self.activatePreferredUSInputSource()
+                self.recordTraceState("excluded_window_entered", details: ["expectedPID": String(expectedPID)])
+            }
             self.recordTraceState(
                 "focused_element_classified",
                 details: [
