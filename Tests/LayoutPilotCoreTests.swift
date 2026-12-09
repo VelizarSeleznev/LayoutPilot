@@ -792,6 +792,15 @@ final class LayoutPilotCoreTests: XCTestCase {
         )
     }
 
+    func testRegnWindowExcludesSmartInput() {
+        XCTAssertTrue(SmartInputService.isExcludedWindowTitle("Opgave 6.8.1 – Regn"))
+        XCTAssertTrue(SmartInputService.isExcludedWindowTitle("Opgave 6.8.1 – Regn — Zen Browser"))
+        XCTAssertTrue(SmartInputService.isExcludedWindowTitle("Opgave 6.8.1 – Regn – Google Chrome"))
+        XCTAssertFalse(SmartInputService.isExcludedWindowTitle("Regnvejr i dag – DMI"))
+        XCTAssertFalse(SmartInputService.isExcludedWindowTitle("Om – Regnskab"))
+        XCTAssertFalse(SmartInputService.isExcludedWindowTitle(nil))
+    }
+
     func testRealtimeGameRuntimesOnlyBypassSmartInputOutsideTextFields() {
         XCTAssertTrue(SmartInputService.shouldBypassSmartInput(
             for: "org.summerengine.editor",

@@ -53,6 +53,9 @@ public final class SmartInputService: @unchecked Sendable {
         var keyboardTextMap: KeyboardEventTextMap?
         var focusedElementKind: AXFocusedElementKind = .unknown
         var terminalPane: TerminalPaneFocus?
+        /// The focused window belongs to an app whose own editor must not be rewritten
+        /// (see `excludedWindowTitleMarkers`), e.g. the Regn math editor in a browser tab.
+        var windowExcludesSmartInput = false
 
         /// The herdr pane whose agent prompt has the keyboard, if any. The pane is only trusted
         /// while its terminal is still the frontmost application.
@@ -1023,6 +1026,7 @@ public final class SmartInputService: @unchecked Sendable {
         _inputContext.bundleID = bundleID
         _inputContext.processIdentifier = processIdentifier
         _inputContext.focusedElementKind = .unknown
+        _inputContext.windowExcludesSmartInput = false
         lock.unlock()
         if previous.bundleID != bundleID || previous.processIdentifier != processIdentifier {
             resetTransientInputState()
@@ -1143,9 +1147,11 @@ public final class SmartInputService: @unchecked Sendable {
         focusInspectionQueue.async { [weak self] in
             guard let self else { return }
             let kind = AXFocusInspector.focusedElementKind(expectedPID: expectedPID)
+            let excluded = Self.isExcludedWindowTitle(Self.focusedWindowTitle(pid: expectedPID))
             self.lock.lock()
             if self._inputContext.processIdentifier == expectedPID {
                 self._inputContext.focusedElementKind = kind
+                self._inputContext.windowExcludesSmartInput = excluded
             }
             self.lock.unlock()
             self.recordTraceState(
@@ -1570,6 +1576,16 @@ public final class SmartInputService: @unchecked Sendable {
                 handler()
                 return nil
             }
+        }
+
+        if inputContext.windowExcludesSmartInput {
+            traceDecision = "bypass_excluded_window"
+            resetBuffer()
+            resetContextHistory()
+            editedWordTracker.reset()
+            setDeferredShortTokenConversion(nil)
+            deactivateLastReplacement()
+            return Unmanaged.passUnretained(event)
         }
 
         if Self.shouldBypassSmartInput(
@@ -2566,6 +2582,34 @@ public final class SmartInputService: @unchecked Sendable {
         Self.shouldForceUSForBrowserNewTab(keyCode: keyCode, flags: flags, bundleID: bundleID)
     }
 
+    /// Windows whose title contains one of these run an editor with its own input handling,
+    /// where rewriting typed text breaks it. Regn (a math editor at localhost) titles its tab
+    /// "<document> – Regn"; browsers put the tab title into the window title.
+    static let excludedWindowTitleMarkers = [" – Regn"]
+
+    static func isExcludedWindowTitle(_ title: String?) -> Bool {
+        guard let title else { return false }
+        return excludedWindowTitleMarkers.contains { marker in
+            title.hasSuffix(marker) || title.contains(marker + " ")
+        }
+    }
+
+    private static func focusedWindowTitle(pid: pid_t) -> String? {
+        let application = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(application, 0.25)
+        var window: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(application, kAXFocusedWindowAttribute as CFString, &window) == .success,
+              let window,
+              CFGetTypeID(window) == AXUIElementGetTypeID() else {
+            return nil
+        }
+        var title: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(window as! AXUIElement, kAXTitleAttribute as CFString, &title) == .success else {
+            return nil
+        }
+        return title as? String
+    }
+
     static func shouldBypassSmartInput(
         for bundleID: String,
         focusedElementKind: AXFocusedElementKind
@@ -2633,7 +2677,7 @@ public final class SmartInputService: @unchecked Sendable {
     
     private func shouldHandleCurrentContext(_ context: InputContextSnapshot) -> Bool {
         let bundleID = context.bundleID
-        guard !Self.shouldBypassSmartInput(
+        guard !context.windowExcludesSmartInput, !Self.shouldBypassSmartInput(
             for: bundleID,
             focusedElementKind: context.focusedElementKind
         ) else {
