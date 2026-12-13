@@ -396,6 +396,20 @@ public final class SmartInputService: @unchecked Sendable {
         onHideSuggestions?()
     }
 
+    private func resetWordAfterPointerClick() {
+        lock.lock()
+        let hadWord = !buffer.token.isEmpty
+        buffer.reset()
+        editedWordTracker.reset()
+        contextHistory.reset()
+        _deferredShortTokenConversion = nil
+        _lastReplacement?.isActive = false
+        lock.unlock()
+        if hadWord {
+            recordTraceState("word_reset_after_pointer_click")
+        }
+    }
+
     private var _allowedBundleIDs = Set<String>()
     
     public var allowedBundleIDs: Set<String> {
@@ -728,6 +742,7 @@ public final class SmartInputService: @unchecked Sendable {
     private var focusObserverApplication: AXUIElement?
     private var workspaceNotificationTokens: [NSObjectProtocol] = []
     private var defaultNotificationTokens: [NSObjectProtocol] = []
+    private var mouseDownMonitor: Any?
     private var distributedNotificationTokens: [NSObjectProtocol] = []
     
     public init() {
@@ -754,6 +769,17 @@ public final class SmartInputService: @unchecked Sendable {
         requestAccessibilityPermissionIfNeeded()
         cacheLayouts()
         learningStore.bootstrapFromEventLogIfNeeded()
+
+        // A click moves the caret or focuses another field without a key press, so the word
+        // being typed no longer continues. Without this, in Zen (whose web fields expose no AX
+        // focus change) the last word of the previous field was glued to the next one:
+        // "name" + "l'ven" matched no Danish word. A global monitor is passive and never sees
+        // clicks on LayoutPilot's own windows, so its suggestion list keeps working.
+        mouseDownMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] _ in
+            self?.resetWordAfterPointerClick()
+        }
 
         defaultNotificationTokens.append(
             NotificationCenter.default.addObserver(
