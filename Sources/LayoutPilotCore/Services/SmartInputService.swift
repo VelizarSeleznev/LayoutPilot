@@ -370,6 +370,90 @@ public final class SmartInputService: @unchecked Sendable {
         _lastReplacement?.isActive = false
     }
 
+    private func clearErasureWatch() {
+        lock.lock(); defer { lock.unlock() }
+        _erasureWatch = nil
+    }
+
+    private func noteErasureWatchTypedCharacter(bundleID: String) {
+        lock.lock(); defer { lock.unlock() }
+        guard var watch = _erasureWatch else { return }
+        guard watch.bundleID == nil || watch.bundleID == bundleID,
+              !watch.isExpired(at: Date()) else {
+            _erasureWatch = nil
+            return
+        }
+        watch.noteTypedCharacter()
+        _erasureWatch = watch
+    }
+
+    private func noteErasureWatchBackspace(bundleID: String, flags: CGEventFlags) {
+        lock.lock()
+        guard var watch = _erasureWatch else {
+            lock.unlock()
+            return
+        }
+        // Option/Command+Backspace delete words or lines: the count is lost.
+        guard watch.bundleID == nil || watch.bundleID == bundleID,
+              !watch.isExpired(at: Date()),
+              flags.intersection([.maskAlternate, .maskCommand, .maskControl]).isEmpty else {
+            _erasureWatch = nil
+            lock.unlock()
+            return
+        }
+        let erasedNow = watch.noteBackspace(at: Date())
+        _erasureWatch = watch
+        let last = _lastReplacement
+        lock.unlock()
+        if erasedNow, let last {
+            recordTraceAction(
+                "replacement_erased_after_undo_window",
+                bundleID: last.bundleID,
+                sourceLayoutID: last.originalLayoutID,
+                targetLayoutID: last.targetLayoutID,
+                original: last.original,
+                replacement: last.replacement,
+                boundary: last.boundary,
+                details: ["mode": last.mode]
+            )
+        }
+    }
+
+    /// Learns a rejection when the word being committed retypes the original of a
+    /// conversion the user has just erased.
+    private func learnRejectionIfRetyped(_ token: String, bundleID: String) {
+        lock.lock()
+        guard let watch = _erasureWatch else {
+            lock.unlock()
+            return
+        }
+        let matches = (watch.bundleID == nil || watch.bundleID == bundleID) &&
+            !watch.isExpired(at: Date()) &&
+            watch.isRetype(of: token)
+        let last = _lastReplacement
+        if watch.isErased || watch.isExpired(at: Date()) {
+            _erasureWatch = nil
+        }
+        lock.unlock()
+        guard matches, let last, last.original.lowercased() == watch.original.lowercased() else {
+            return
+        }
+        recordRejectedConversionIfNeeded(last)
+        SmartInputEventLog.shared.record(.init(
+            kind: "replacement_rejected_by_retype",
+            mode: last.mode,
+            reason: "converted word was erased and the original typed again",
+            bundleID: last.bundleID,
+            sourceLayoutID: last.originalLayoutID,
+            targetLayoutID: last.targetLayoutID,
+            original: last.original,
+            replacement: last.replacement,
+            boundary: last.boundary,
+            replacementAgeLimit: _smartBilingualUndoDelay,
+            suppressionReason: "learned_user_rejection"
+        ))
+    }
+
     private func getDeferredShortTokenConversion() -> DeferredShortTokenConversion? {
         lock.lock(); defer { lock.unlock() }
         return _deferredShortTokenConversion
@@ -387,6 +471,7 @@ public final class SmartInputService: @unchecked Sendable {
         contextHistory.reset()
         _deferredShortTokenConversion = nil
         _lastReplacement = nil
+        _erasureWatch = nil
         _suggestionsActive = false
         _activeSuggestions = []
         _activeSelectCallback = nil
@@ -404,6 +489,7 @@ public final class SmartInputService: @unchecked Sendable {
         contextHistory.reset()
         _deferredShortTokenConversion = nil
         _lastReplacement?.isActive = false
+        _erasureWatch = nil
         lock.unlock()
         if hadWord {
             recordTraceState("word_reset_after_pointer_click")
@@ -678,6 +764,62 @@ public final class SmartInputService: @unchecked Sendable {
         }
     }
 
+    /// Follows the text after a layout conversion after its undo window has closed: when
+    /// the user deletes the converted word and types the original again, the conversion
+    /// was wrong, even though no immediate Backspace undid it.
+    struct ReplacementErasureTracker: Equatable {
+        static let eraseWindow: TimeInterval = 30
+        static let retypeWindow: TimeInterval = 30
+
+        let replacementLength: Int
+        let original: String
+        let bundleID: String?
+        let startedAt: Date
+        private(set) var charactersAfter: Int
+        private(set) var erasedCharacters = 0
+        private(set) var erasedAt: Date?
+
+        init(original: String, replacement: String, boundary: String, bundleID: String?, startedAt: Date) {
+            self.original = original
+            self.replacementLength = replacement.count
+            self.bundleID = bundleID
+            self.startedAt = startedAt
+            self.charactersAfter = boundary.count
+        }
+
+        var isErased: Bool { erasedAt != nil }
+
+        func isExpired(at now: Date) -> Bool {
+            if let erasedAt {
+                return now.timeIntervalSince(erasedAt) > Self.retypeWindow
+            }
+            return now.timeIntervalSince(startedAt) > Self.eraseWindow
+        }
+
+        mutating func noteTypedCharacter() {
+            charactersAfter += 1
+        }
+
+        /// Returns true when this Backspace deleted the last character of the replacement.
+        mutating func noteBackspace(at now: Date) -> Bool {
+            if charactersAfter > 0 {
+                charactersAfter -= 1
+                return false
+            }
+            erasedCharacters += 1
+            guard erasedAt == nil, erasedCharacters >= replacementLength else {
+                return false
+            }
+            erasedAt = now
+            return true
+        }
+
+        func isRetype(of token: String) -> Bool {
+            isErased && !token.isEmpty &&
+                token.lowercased() == original.lowercased()
+        }
+    }
+
     private struct LastReplacementInfo {
         let mode: String
         let reason: String
@@ -730,6 +872,7 @@ public final class SmartInputService: @unchecked Sendable {
     }
 
     private var _lastReplacement: LastReplacementInfo?
+    private var _erasureWatch: ReplacementErasureTracker?
     private var _deferredShortTokenConversion: DeferredShortTokenConversion?
     
     private var eventTap: CFMachPort?
@@ -1778,6 +1921,7 @@ public final class SmartInputService: @unchecked Sendable {
                     ))
                 }
             }
+            noteErasureWatchBackspace(bundleID: activeBundleID, flags: flags)
             let bufferBefore = getBufferToken()
             editedWordTracker.noteBackspace(bufferWasEmpty: bufferBefore.isEmpty)
             removeLastFromBuffer()
@@ -1797,6 +1941,7 @@ public final class SmartInputService: @unchecked Sendable {
         } else if keyCode == 123 || keyCode == 124 || keyCode == 125 || keyCode == 126 || keyCode == 53 || keyCode == 48 || keyCode == 36 {
             traceDecision = "navigation_or_commit_key_reset"
             // Arrow keys (123-126), Escape (53), Tab (48), Return (36)
+            clearErasureWatch()
             resetBuffer()
             resetContextHistory()
             editedWordTracker.reset()
@@ -1816,6 +1961,7 @@ public final class SmartInputService: @unchecked Sendable {
         
         if flags.contains(.maskCommand) || flags.contains(.maskControl) || flags.contains(.maskAlternate) {
             traceDecision = "modifier_shortcut_reset"
+            clearErasureWatch()
             resetBuffer()
             resetContextHistory()
             editedWordTracker.reset()
@@ -1855,6 +2001,8 @@ public final class SmartInputService: @unchecked Sendable {
             deactivateLastReplacement()
             return Unmanaged.passUnretained(event)
         }
+
+        noteErasureWatchTypedCharacter(bundleID: activeBundleID)
 
         if text != rawText {
             recordTraceState("physical_key_text_resolved", details: [
@@ -1943,6 +2091,7 @@ public final class SmartInputService: @unchecked Sendable {
                 )
             }
             let originalToken = tokenResolution.token
+            learnRejectionIfRetyped(originalToken, bundleID: activeBundleID)
             // The buffer uses physical-key translation for supported direct layouts.
             // Raw session-tap Unicode can lag behind a confirmed layout switch. For
             // other layouts retain script inference to avoid same-text conversions.
@@ -2485,6 +2634,9 @@ public final class SmartInputService: @unchecked Sendable {
         for effect in effects {
             switch effect {
             case .switchLayout:
+                if undoFreshReplacementForGlobe() {
+                    continue
+                }
                 inputSourceQueue.async { [weak self] in
                     self?.switchLayoutForDictationGesture()
                 }
@@ -2512,6 +2664,48 @@ public final class SmartInputService: @unchecked Sendable {
                 break
             }
         }
+    }
+
+    /// Globe right after a layout conversion means the conversion was wrong: put the
+    /// original text back and return to its layout instead of switching layouts.
+    private func undoFreshReplacementForGlobe() -> Bool {
+        guard let last = getLastReplacement(),
+              Self.shouldUndoReplacementOnGlobe(
+                  mode: last.mode,
+                  isActive: last.isActive,
+                  allowsBackspaceUndo: last.allowsBackspaceUndo,
+                  elapsed: Date().timeIntervalSince(last.timestamp),
+                  undoWindow: _smartBilingualUndoDelay,
+                  sameApplication: last.bundleID == nil ||
+                      last.bundleID == inputContextSnapshot().bundleID
+              ) else {
+            return false
+        }
+        performReplacementUndo(
+            last,
+            elapsed: Date().timeIntervalSince(last.timestamp),
+            keyCode: Int64(globeKeyCode),
+            deleteBoundary: !last.boundaryBackspaceConsumed,
+            restoreBoundary: true,
+            reason: "globe pressed within undo window"
+        )
+        // A second tap (dictation) must not restore a layout from an older Globe tap.
+        inputSourceQueue.async { [weak self] in
+            self?.layoutBeforeDictationTap = nil
+        }
+        return true
+    }
+
+    static func shouldUndoReplacementOnGlobe(
+        mode: String,
+        isActive: Bool,
+        allowsBackspaceUndo: Bool,
+        elapsed: TimeInterval,
+        undoWindow: TimeInterval,
+        sameApplication: Bool
+    ) -> Bool {
+        isActive && allowsBackspaceUndo && sameApplication &&
+            mode.hasPrefix("bilingual") && elapsed <= undoWindow
     }
 
     private func dictationHoldDeadline(_ token: UUID) {
@@ -3304,6 +3498,22 @@ public final class SmartInputService: @unchecked Sendable {
         return range.location == NSNotFound
     }
 
+    /// The macOS spell checker accepts any word written in capitals, so "ЬФЛУК" passed as
+    /// Russian. Check capitals in lowercase instead.
+    /// Two or more capitals ("ЬФЛУКб" from "MAKER,") count as capitals: a plain
+    /// capitalized word ("Кут") is checked as typed.
+    static func spellingForm(of word: String) -> String {
+        isAllUppercaseWord(word) ? word.lowercased() : word
+    }
+
+    static func isAllUppercaseWord(_ word: String) -> Bool {
+        word.filter { $0.isLetter && $0.isUppercase }.count >= 2
+    }
+
+    static func isLettersOnly(_ word: String) -> Bool {
+        !word.isEmpty && word.allSatisfy { $0.isLetter }
+    }
+
     private func hasGuesses(for word: String, language: String) -> Bool {
         let range = NSRange(location: 0, length: word.utf16.count)
         let guesses = checker.guesses(forWordRange: range, in: word, language: language, inSpellDocumentWithTag: 0)
@@ -3512,7 +3722,7 @@ public final class SmartInputService: @unchecked Sendable {
         }
 
         if let exactCandidate,
-           isValidRussianWord(exactCandidate.replacement) {
+           isValidRussianWord(Self.spellingForm(of: exactCandidate.replacement)) {
             return exactCandidate
         }
 
@@ -3528,7 +3738,7 @@ public final class SmartInputService: @unchecked Sendable {
                       sourceLayoutID: sourceLayoutID,
                       contextWords: contextWords
                   ),
-                  isValidRussianWord(prefixCandidate.replacement) else {
+                  isValidRussianWord(Self.spellingForm(of: prefixCandidate.replacement)) else {
                 continue
             }
             return BilingualResult(
@@ -3598,12 +3808,20 @@ public final class SmartInputService: @unchecked Sendable {
             if isLatinWord(token), isValidEnglishWord(token) {
                 return nil
             }
+            // "MAKER," is an English word followed by a comma, even though "," is "б".
+            let letterCore = token.trimmingCharacters(in: CharacterSet.letters.inverted)
+            if letterCore != token, letterCore.count >= 2,
+               isLatinWord(letterCore), isValidEnglishWord(letterCore) {
+                return nil
+            }
             
             let rawTranslated = translateEnglishToRussian(token)
             let translated = correctingDoubleInitialUppercase(in: rawTranslated) ?? rawTranslated
             guard isCyrillicWord(translated) else { return nil }
-            let isWord = isValidRussianWord(translated)
+            let isWord = isValidRussianWord(Self.spellingForm(of: translated))
             let isLikelyWord = token.count >= 4 &&
+                               !Self.isAllUppercaseWord(token) &&
+                               Self.isLettersOnly(token) &&
                                hasGuesses(for: translated, language: "ru") &&
                                !hasGuesses(for: token, language: "en")
             
@@ -3620,8 +3838,9 @@ public final class SmartInputService: @unchecked Sendable {
             let rawTranslated = translateRussianToEnglish(token)
             let translated = correctingDoubleInitialUppercase(in: rawTranslated) ?? rawTranslated
             guard isEnglishLexicalToken(translated) else { return nil }
-            let isWord = isValidEnglishWord(translated)
+            let isWord = isValidEnglishWord(Self.spellingForm(of: translated))
             let isLikelyWord = token.count >= 4 &&
+                               !Self.isAllUppercaseWord(token) &&
                                hasGuesses(for: translated, language: "en") &&
                                !hasGuesses(for: token, language: "ru")
             
@@ -3910,6 +4129,15 @@ public final class SmartInputService: @unchecked Sendable {
             isActive: true,
             boundaryBackspaceConsumed: false
         ))
+        lock.lock()
+        _erasureWatch = mode == "snippet" ? nil : ReplacementErasureTracker(
+            original: original,
+            replacement: replacement,
+            boundary: boundary,
+            bundleID: bundleID,
+            startedAt: Date()
+        )
+        lock.unlock()
 
         SmartInputEventLog.shared.record(.init(
             kind: "replacement",
@@ -4019,7 +4247,9 @@ public final class SmartInputService: @unchecked Sendable {
         _ last: LastReplacementInfo,
         elapsed: Double,
         keyCode: Int64,
-        deleteBoundary: Bool
+        deleteBoundary: Bool,
+        restoreBoundary: Bool = false,
+        reason: String = "backspace within undo window"
     ) {
         recordTraceAction(
             "replacement_undo_started",
@@ -4038,6 +4268,7 @@ public final class SmartInputService: @unchecked Sendable {
             ]
         )
         deactivateLastReplacement()
+        clearErasureWatch()
         recordRejectedConversionIfNeeded(last)
         
         let charsToDeleteCount = last.replacement.count + (deleteBoundary ? last.boundary.count : 0)
@@ -4045,7 +4276,7 @@ public final class SmartInputService: @unchecked Sendable {
             postKey(51) // Post Backspace
         }
         
-        postText(last.original)
+        postText(last.original + (deleteBoundary && restoreBoundary ? last.boundary : ""))
         
         if let originalLayoutID = last.originalLayoutID {
             DispatchQueue.main.async { [weak self] in
@@ -4062,7 +4293,7 @@ public final class SmartInputService: @unchecked Sendable {
         SmartInputEventLog.shared.record(.init(
             kind: "replacement_undo",
             mode: last.mode,
-            reason: "backspace within undo window",
+            reason: reason,
             bundleID: last.bundleID,
             sourceLayoutID: last.originalLayoutID,
             targetLayoutID: last.targetLayoutID,

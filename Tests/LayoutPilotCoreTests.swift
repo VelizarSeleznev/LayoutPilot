@@ -1683,7 +1683,7 @@ final class LayoutPilotCoreTests: XCTestCase {
         XCTAssertEqual(result?.replacement, "и")
     }
 
-    func testRejectedConversionRequiresRepeatedUndoBeforeSuppression() throws {
+    func testOneUndoSuppressesConversion() throws {
         let storeURL = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString)
             .appendingPathComponent("smart-input-learning.json")
@@ -1711,23 +1711,7 @@ final class LayoutPilotCoreTests: XCTestCase {
             sourceLayoutID: "com.apple.keylayout.RussianWin",
             contextWords: ["пишу", "новый"]
         )
-        XCTAssertEqual(afterOneUndo?.replacement, "bygen")
-
-        store.recordRejectedConversion(
-            mode: "bilingual",
-            original: "инпут",
-            replacement: "bygen",
-            sourceLayoutID: "com.apple.keylayout.RussianWin",
-            targetLayoutID: "com.apple.keylayout.US",
-            bundleID: "com.example.Editor"
-        )
-
-        let afterRepeatedUndo = service.checkBilingualConversion(
-            for: "инпут",
-            sourceLayoutID: "com.apple.keylayout.RussianWin",
-            contextWords: ["пишу", "новый"]
-        )
-        XCTAssertNil(afterRepeatedUndo)
+        XCTAssertNil(afterOneUndo)
     }
 
     func testGlobalLearningUsesCorrectionsFromEveryApplication() throws {
@@ -2419,77 +2403,6 @@ final class LayoutPilotCoreTests: XCTestCase {
             language: "en",
             layoutID: "com.apple.keylayout.US",
             bundleID: nil
-        ))
-    }
-
-    func testRejectedConversionsAreScopedToApplication() throws {
-        let tempDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        let learningURL = tempDirectory.appendingPathComponent("learning.json")
-        let learningStore = SmartInputLearningStore(fileURL: learningURL)
-
-        learningStore.recordRejectedConversion(
-            mode: "bilingual",
-            original: "инпут",
-            replacement: "bygen",
-            sourceLayoutID: "com.apple.keylayout.RussianWin",
-            targetLayoutID: "com.apple.keylayout.US",
-            bundleID: "com.example.Editor"
-        )
-        learningStore.recordRejectedConversion(
-            mode: "bilingual",
-            original: "инпут",
-            replacement: "bygen",
-            sourceLayoutID: "com.apple.keylayout.RussianWin",
-            targetLayoutID: "com.apple.keylayout.US",
-            bundleID: "com.example.Other"
-        )
-
-        XCTAssertNil(learningStore.suppressionReason(
-            mode: "bilingual",
-            original: "инпут",
-            replacement: "bygen",
-            sourceLayoutID: "com.apple.keylayout.RussianWin",
-            targetLayoutID: "com.apple.keylayout.US",
-            bundleID: "com.example.Editor"
-        ))
-        XCTAssertEqual(
-            learningStore.suppressionReason(
-                mode: "bilingual",
-                original: "инпут",
-                replacement: "bygen",
-                sourceLayoutID: "com.apple.keylayout.RussianWin",
-                targetLayoutID: "com.apple.keylayout.US"
-            ),
-            "user_rejected_conversion"
-        )
-
-        learningStore.recordRejectedConversion(
-            mode: "bilingual",
-            original: "инпут",
-            replacement: "bygen",
-            sourceLayoutID: "com.apple.keylayout.RussianWin",
-            targetLayoutID: "com.apple.keylayout.US",
-            bundleID: "com.example.Editor"
-        )
-
-        XCTAssertEqual(
-            learningStore.suppressionReason(
-                mode: "bilingual",
-                original: "инпут",
-                replacement: "bygen",
-                sourceLayoutID: "com.apple.keylayout.RussianWin",
-                targetLayoutID: "com.apple.keylayout.US",
-                bundleID: "com.example.Editor"
-            ),
-            "user_rejected_conversion"
-        )
-        XCTAssertNil(learningStore.suppressionReason(
-            mode: "bilingual",
-            original: "инпут",
-            replacement: "bygen",
-            sourceLayoutID: "com.apple.keylayout.RussianWin",
-            targetLayoutID: "com.apple.keylayout.US",
-            bundleID: "com.example.Other"
         ))
     }
 

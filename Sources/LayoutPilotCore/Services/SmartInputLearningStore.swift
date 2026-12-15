@@ -22,7 +22,7 @@ public final class SmartInputLearningStore: @unchecked Sendable {
     private var saveScheduled = false
     private var hasUnsavedChanges = false
     private let acceptedWordPromotionCount = 3
-    private let rejectedConversionSuppressionCount = 2
+    private let rejectedConversionSuppressionCount = 1
     private let acceptedWordLimit = 2_000
     /// The full state is ~1 MB once `acceptedWordLimit` is reached, and every save re-encodes
     /// and rewrites all of it. At a 2s debounce that meant a megabyte of JSON per two seconds
@@ -191,6 +191,8 @@ public final class SmartInputLearningStore: @unchecked Sendable {
             sourceLayoutID: sourceLayoutID,
             targetLayoutID: targetLayoutID
         )
+        // One undo is enough: "ren" -> "кут" undone in a browser came back in another
+        // app four minutes later while two undos were required.
         if let conversion = state.conversions[key] {
             let rejectedCount = bundleID.flatMap {
                 conversion.rejectedCountsByBundleID?[$0]
