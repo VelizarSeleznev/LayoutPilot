@@ -76,6 +76,35 @@ final class ReplacementRejectionTests: XCTestCase {
         }
     }
 
+    func testOneUndoOfAWordTheUserTypesIsNotEnough() {
+        let store = makeStore()
+        let service = SmartInputService(learningStore: store)
+        for _ in 0..<5 {
+            store.recordAcceptedWord("меня", layoutID: "com.apple.keylayout.RussianWin", bundleID: nil)
+        }
+        func reject() {
+            store.recordRejectedConversion(
+                mode: "bilingual",
+                original: "vtyz",
+                replacement: "меня",
+                sourceLayoutID: "com.apple.keylayout.US",
+                targetLayoutID: "com.apple.keylayout.RussianWin",
+                bundleID: "com.openai.codex"
+            )
+        }
+        // Logged on 15.12.2026: one undo on 04.12 blocked "vtyz" -> "меня".
+        reject()
+        XCTAssertEqual(service.checkBilingualConversion(
+            for: "vtyz",
+            sourceLayoutID: "com.apple.keylayout.US"
+        )?.replacement, "меня")
+        reject()
+        XCTAssertNil(service.checkBilingualConversion(
+            for: "vtyz",
+            sourceLayoutID: "com.apple.keylayout.US"
+        ))
+    }
+
     // MARK: Late erasure
 
     func testErasingReplacementAfterTypingMoreThenRetypingIsRejection() {

@@ -22,7 +22,7 @@ public final class SmartInputLearningStore: @unchecked Sendable {
     private var saveScheduled = false
     private var hasUnsavedChanges = false
     private let acceptedWordPromotionCount = 3
-    private let rejectedConversionSuppressionCount = 1
+    private let rejectedConversionSuppressionCount = 2
     private let acceptedWordLimit = 2_000
     /// The full state is ~1 MB once `acceptedWordLimit` is reached, and every save re-encodes
     /// and rewrites all of it. At a 2s debounce that meant a megabyte of JSON per two seconds
@@ -191,13 +191,14 @@ public final class SmartInputLearningStore: @unchecked Sendable {
             sourceLayoutID: sourceLayoutID,
             targetLayoutID: targetLayoutID
         )
-        // One undo is enough: "ren" -> "кут" undone in a browser came back in another
-        // app four minutes later while two undos were required.
         if let conversion = state.conversions[key] {
             let rejectedCount = bundleID.flatMap {
                 conversion.rejectedCountsByBundleID?[$0]
             } ?? (bundleID == nil ? conversion.rejectedCount : 0)
-            if rejectedCount >= rejectedConversionSuppressionCount {
+            if rejectedCount >= rejectedConversionSuppressionCountLocked(
+                replacement: replacement,
+                targetLayoutID: targetLayoutID
+            ) {
                 return "user_rejected_conversion"
             }
         }
@@ -482,6 +483,23 @@ public final class SmartInputLearningStore: @unchecked Sendable {
         state.acceptedWords = Dictionary(
             uniqueKeysWithValues: retained.map { ($0.key, $0.value) }
         )
+    }
+
+    /// One undo is enough for a result the user never types ("ren" -> "кут" came back
+    /// in another app minutes after it was undone). A word the user types all the time
+    /// ("vtyz" -> "меня") needs two: a single Backspace there is usually a typo fix,
+    /// and one such undo on 04.12 blocked "меня" for good. Short results keep two.
+    private func rejectedConversionSuppressionCountLocked(
+        replacement: String,
+        targetLayoutID: String?
+    ) -> Int {
+        guard replacement.filter(\.isLetter).count >= 3 else {
+            return rejectedConversionSuppressionCount
+        }
+        let typedByUser = state.acceptedWords[
+            Self.wordKey(word: replacement, layoutID: targetLayoutID)
+        ].map { $0.count >= acceptedWordPromotionCount } ?? false
+        return typedByUser ? rejectedConversionSuppressionCount : 1
     }
 
     private static func normalizedWord(_ word: String) -> String {
