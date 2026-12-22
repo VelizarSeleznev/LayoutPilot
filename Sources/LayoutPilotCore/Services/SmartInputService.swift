@@ -1362,12 +1362,25 @@ public final class SmartInputService: @unchecked Sendable {
         }
     }
 
+    /// The Firefox or Zen process already asked to show its pages. Used on focusInspectionQueue only.
+    private var geckoAnnouncedPID: pid_t?
+
     /// Runs on focusInspectionQueue.
     private func refreshFocusedElement(expectedPID: pid_t?, requestedAt: Date) {
         guard let expectedPID, inputContextSnapshot().processIdentifier == expectedPID else { return }
         let bundleID = inputContextSnapshot().bundleID
         let isBrowser = BrowserURLService.isBrowser(bundleID: bundleID)
         let field = AXFocusInspector.focusedField(expectedPID: expectedPID, includesPage: isBrowser)
+        if isBrowser, field.role != nil, field.pageURL == nil, BrowserURLService.isGecko(bundleID: bundleID),
+           geckoAnnouncedPID != expectedPID {
+            geckoAnnouncedPID = expectedPID
+            AXFocusInspector.announceToGecko(pid: expectedPID)
+            for delay in [0.3, 1.0] {
+                focusInspectionQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    self?.refreshFocusedElement(expectedPID: expectedPID, requestedAt: requestedAt)
+                }
+            }
+        }
         let kind = field.kind
         let excluded = Self.isExcludedWindowTitle(Self.focusedWindowTitle(pid: expectedPID))
         self.lock.lock()

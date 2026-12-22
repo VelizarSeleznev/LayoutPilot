@@ -95,6 +95,10 @@ public enum BrowserURLService {
         return browsers.contains(bundleID)
     }
     
+    static func isGecko(bundleID: String) -> Bool {
+        bundleID == "app.zen-browser.zen" || bundleID == "org.mozilla.firefox"
+    }
+
     private static func isChromiumOrFirefox(_ bundleID: String?) -> Bool {
         guard let bundleID else { return false }
         return isBrowser(bundleID: bundleID) && bundleID != "com.apple.Safari"

@@ -81,13 +81,8 @@ public enum AXFocusInspector {
 
         let systemWide = AXUIElementCreateSystemWide()
         var focusedRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-            systemWide,
-            kAXFocusedUIElementAttribute as CFString,
-            &focusedRef
-        ) == .success,
-        let focusedRef,
-        CFGetTypeID(focusedRef) == AXUIElementGetTypeID() else {
+        AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focusedRef)
+        guard let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() else {
             return FocusedField()
         }
         let element = focusedRef as! AXUIElement
@@ -110,6 +105,16 @@ public enum AXFocusInspector {
                 .first { !$0.isEmpty }
         }
         return field
+    }
+
+    /// A freshly started Firefox or Zen shows only its window until an assistive app announces
+    /// itself this way. It reports an error for the attribute and still builds its pages' tree.
+    nonisolated static func announceToGecko(pid: pid_t) {
+        AXUIElementSetAttributeValue(
+            AXUIElementCreateApplication(pid),
+            "AXEnhancedUserInterface" as CFString,
+            kCFBooleanTrue
+        )
     }
 
     /// The address of the outermost page: a sign-in form in a frame belongs to the site shown.

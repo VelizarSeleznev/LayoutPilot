@@ -130,3 +130,7 @@ stopped forgets everything.
 
 Triggers that start with a symbol (`@@`, `@work`) also work by their keys on a Russian layout
 (`PhysicalSnippetMatcher`). `""` expands at once in an empty or email field, elsewhere after a space.
+
+A freshly started Zen or Firefox exposes only its window. LayoutPilot sets `AXEnhancedUserInterface`
+on it once per process, after which pages and fields are visible. When testing this, do not query the
+browser with another accessibility tool at the same time: that can wake it too and hide a failure.
