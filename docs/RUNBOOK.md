@@ -111,3 +111,22 @@ Force the recreate path (coalesced, at most once per 10 s) by posting the distri
 notification `com.velizard.LayoutPilot.reassertEventTap`. The key trace records
 `event_tap_reassert`, `event_tap_torn_down`, `event_tap_started`, and any
 `event_tap_count_anomaly` or `event_tap_callback_stuck_disabled` from the watchdog.
+
+## Learned layouts
+
+`LayoutMemory` counts letters per layout for each place the user types in and picks a layout when
+that place gets focus. It is stored in `~/Library/Application Support/LayoutPilot/layout-memory.json`
+(letter counts, site hosts and field names, never the typed text). Deleting the file while the app is
+stopped forgets everything.
+
+- Places, most specific first: `site:<host> field:<role|id|label>`, `site:<host>`, `app:<bundle>`,
+  `pane:<terminal pane>`, `agent:<name>`, `agent` (shared by terminal agents, Claude and Codex).
+- Sign-in, email and password fields and the lock screen are always Latin. An unknown single-line
+  form field starts in Latin; an unknown text area or search field keeps the current layout.
+- A Globe switch wins until letters are typed. Nothing switches once typing has started in a field.
+- Explicit website and "profile" application rules take precedence. A terminal running an agent
+  is the exception: the agent's learned layout applies, and its shell gets U.S.
+- Each decision is in the key trace as `learned_layout_context`.
+
+Triggers that start with a symbol (`@@`, `@work`) also work by their keys on a Russian layout
+(`PhysicalSnippetMatcher`). `""` expands at once in an empty or email field, elsewhere after a space.

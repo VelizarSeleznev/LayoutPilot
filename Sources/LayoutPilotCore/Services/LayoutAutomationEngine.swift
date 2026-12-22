@@ -21,6 +21,7 @@ public final class LayoutAutomationEngine {
     private let store: LayoutPilotStore
     private let inputSourceClient: InputSourceClient
     private let activeContextProvider: () -> RecentApplicationContext
+    private let layoutMemory: LayoutMemory?
     private var workspaceNotificationTokens: [NSObjectProtocol] = []
     private var defaultNotificationTokens: [NSObjectProtocol] = []
     private var websiteRefreshTimer: DispatchSourceTimer?
@@ -44,6 +45,7 @@ public final class LayoutAutomationEngine {
         store: LayoutPilotStore,
         inputSourceClient: InputSourceClient = SystemInputSourceClient(),
         terminalPaneFocusProvider: TerminalPaneFocusProviding? = nil,
+        layoutMemory: LayoutMemory? = nil,
         activeContextProvider: @escaping () -> RecentApplicationContext = {
             let application = NSWorkspace.shared.frontmostApplication
             return RecentApplicationContext(
@@ -56,6 +58,7 @@ public final class LayoutAutomationEngine {
         self.inputSourceClient = inputSourceClient
         self.terminalPaneFocusProvider = terminalPaneFocusProvider
         self.activeContextProvider = activeContextProvider
+        self.layoutMemory = layoutMemory
     }
 
     public func start() {
@@ -154,6 +157,8 @@ public final class LayoutAutomationEngine {
             currentSourceID,
             forPreviousContextBeforeActivating: contextKey
         )
+
+        enterLayoutContext(bundleID: bundleID, paneFocus: paneFocus, isNew: enteredNewContext || enteredNewLayoutContext)
 
         guard store.configuration.isLayoutSwitchingActive else {
             rememberCurrentInputSource(currentSourceID, for: contextKey)
@@ -298,13 +303,14 @@ public final class LayoutAutomationEngine {
             && store.configuration.websiteRules.contains { $0.isEnabled }
         guard Self.shouldMonitorWebsite(
             bundleID: application.bundleID,
-            hasEnabledWebsiteRules: hasEnabledRules
+            hasEnabledWebsiteRules: hasEnabledRules || layoutMemory != nil
         ) else {
             stopWebsiteMonitor()
             return
         }
 
-        guard monitoredBrowserBundleID != application.bundleID || websiteRefreshTimer == nil else {
+        guard monitoredBrowserBundleID != application.bundleID
+            || (hasEnabledRules && websiteRefreshTimer == nil) else {
             return
         }
 
@@ -320,6 +326,8 @@ public final class LayoutAutomationEngine {
             }
         }
 
+        // Learned layouts follow window and focus changes alone; only explicit rules poll.
+        guard hasEnabledRules else { return }
         let timer = DispatchSource.makeTimerSource(queue: websiteLookupQueue)
         timer.schedule(
             deadline: .now() + .seconds(Self.websiteFallbackPollInterval),
@@ -356,6 +364,7 @@ public final class LayoutAutomationEngine {
 
         websiteLookupGeneration += 1
         let generation = websiteLookupGeneration
+        let requestedAt = Date()
         let processIdentifier = frontmostApp.processIdentifier
         let bundleID = application.bundleID
 
@@ -385,6 +394,7 @@ public final class LayoutAutomationEngine {
                     return
                 }
                 self.refreshNow(forceApplyRule: true, requestsWebsiteDomain: false)
+                self.applyLearnedWebsiteLayout(field: nil, bundleID: bundleID, requestedAt: requestedAt)
             }
         }
     }
@@ -475,7 +485,8 @@ public final class LayoutAutomationEngine {
             return
         }
 
-        guard let targetSourceID = lastUsedInputSourceByContextKey[contextKey] else {
+        let learnedSourceID = learnedInputSource(currentSourceID: currentSourceID)
+        guard let targetSourceID = learnedSourceID ?? lastUsedInputSourceByContextKey[contextKey] else {
             rememberCurrentInputSource(currentSourceID, for: contextKey)
             publishSnapshot(AutomationSnapshot(
                 frontmostApplicationName: appName,
@@ -631,6 +642,114 @@ public final class LayoutAutomationEngine {
                 matchedRuleDescription: "Matched website \(host) -> \(profile.name)",
                 lastAction: "Switch failed"
             ))
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Learned layouts
+
+    /// Tells the memory where typing happens now. A site is only known once the browser
+    /// has been asked, see `focusedFieldChanged`.
+    private func enterLayoutContext(bundleID: String, paneFocus: TerminalPaneFocus?, isNew: Bool) {
+        guard let layoutMemory else { return }
+        if let paneFocus {
+            layoutMemory.enter(paneFocus.agent.map {
+                LayoutContextResolver.agent($0, paneContextKey: paneFocus.contextKey)
+            })
+        } else if BrowserURLService.isBrowser(bundleID: bundleID) {
+            if isNew { layoutMemory.enter(nil) }
+        } else if HerdrPaneMonitor.hostBundleIDs.contains(bundleID) {
+            layoutMemory.enter(nil)
+        } else {
+            layoutMemory.enter(LayoutContextResolver.application(bundleID: bundleID))
+        }
+    }
+
+    private func learnedInputSource(currentSourceID: String) -> String? {
+        guard let layoutMemory, let context = layoutMemory.activeContext else { return nil }
+        switch layoutMemory.choice(for: context) {
+        case .layout(let sourceID):
+            return sourceID
+        case .latin:
+            return Self.latinInputSource(currentSourceID: currentSourceID, client: inputSourceClient)
+        case nil:
+            return nil
+        }
+    }
+
+    /// The current layout when it is already Latin, otherwise the preferred enabled one.
+    static func latinInputSource(currentSourceID: String, client: InputSourceClient) -> String? {
+        let preferred = ["com.apple.keylayout.ABC", "com.apple.keylayout.US"]
+        if preferred.contains(currentSourceID) { return currentSourceID }
+        let available = client.availableInputSources().map(\.sourceID)
+        return preferred.first(where: available.contains)
+    }
+
+    /// Focus may have moved to another field or page of the frontmost browser.
+    public func focusedFieldChanged(_ field: FocusedField, bundleID: String, requestedAt: Date) {
+        guard layoutMemory != nil,
+              lastExternalApplication?.bundleID == bundleID,
+              activeContextProvider().bundleID == bundleID else { return }
+
+        if let pageURL = field.pageURL {
+            let domain = BrowserURLService.domain(from: pageURL)
+            if activeWebsiteDomain != domain {
+                // Newer than any address lookup still running.
+                websiteLookupGeneration += 1
+                activeWebsiteDomain = domain
+                refreshNow(forceApplyRule: true, requestsWebsiteDomain: false)
+            }
+            applyLearnedWebsiteLayout(field: field, bundleID: bundleID, requestedAt: requestedAt)
+        } else if field.kind == .text {
+            // The address bar: what is typed there says nothing about the page behind it.
+            layoutMemory?.enter(nil)
+        }
+    }
+
+    /// Selects the layout learned for the focused field or site, once on entering it.
+    private func applyLearnedWebsiteLayout(field: FocusedField?, bundleID: String, requestedAt: Date) {
+        guard let layoutMemory else { return }
+        guard let domain = activeWebsiteDomain else {
+            layoutMemory.enter(nil)
+            return
+        }
+        let context = LayoutContextResolver.website(host: domain, field: field)
+        guard context != layoutMemory.activeContext else { return }
+        layoutMemory.enter(context)
+        SmartInputTraceLog.shared.record(.init(
+            sequence: SmartInputTraceLog.shared.nextSequence(),
+            phase: "state_change",
+            decision: "learned_layout_context",
+            bundleID: bundleID,
+            details: [
+                "context": context.keys.first ?? "",
+                "choice": layoutMemory.choice(for: context).map { "\($0)" } ?? "none",
+                "typedAlready": String(layoutMemory.hasTyped(since: requestedAt)),
+            ]
+        ))
+
+        // Never switch under the user's fingers, and never against a rule they wrote.
+        guard store.configuration.isLayoutSwitchingActive,
+              !layoutMemory.hasTyped(since: requestedAt),
+              !store.configuration.websiteRules.contains(where: { rule in
+                  rule.isEnabled && (domain == rule.domain || domain.hasSuffix("." + rule.domain))
+              }),
+              store.effectiveRule(for: bundleID, applicationName: "")?.target == .lastUsed,
+              let currentSourceID = inputSourceClient.currentInputSourceID(),
+              let targetSourceID = learnedInputSource(currentSourceID: currentSourceID),
+              targetSourceID != currentSourceID else { return }
+        do {
+            try activateInputSource(targetSourceID)
+            rememberCurrentInputSource(targetSourceID, for: bundleID)
+            publishSnapshot(AutomationSnapshot(
+                frontmostApplicationName: lastExternalApplication?.applicationName ?? bundleID,
+                frontmostBundleID: bundleID,
+                currentInputSourceID: targetSourceID,
+                matchedRuleDescription: "Learned for \(domain)",
+                lastAction: "Switched to the layout typed here"
+            ))
+            lastErrorMessage = nil
+        } catch {
             lastErrorMessage = error.localizedDescription
         }
     }

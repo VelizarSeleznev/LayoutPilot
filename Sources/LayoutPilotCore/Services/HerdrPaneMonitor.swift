@@ -3,7 +3,8 @@ import ApplicationServices
 import Darwin
 import Foundation
 
-/// The herdr pane that receives keyboard input, when the frontmost terminal window is a herdr client.
+/// The terminal pane that receives keyboard input: a herdr pane when the frontmost window is a
+/// herdr client, otherwise the terminal's own tab, identified by its device.
 public struct TerminalPaneFocus: Equatable, Sendable {
     public var hostBundleID: String
     public var paneID: String
@@ -19,7 +20,11 @@ public struct TerminalPaneFocus: Equatable, Sendable {
     public var isAgent: Bool { agent != nil }
 
     /// Keeps this pane's layout memory apart from the host application and from other panes.
-    public var contextKey: String { "\(hostBundleID)#herdr:\(paneID)" }
+    /// An agent and the shell it was started from are separate contexts too.
+    public var contextKey: String {
+        let pane = "\(hostBundleID)#herdr:\(paneID)"
+        return agent.map { "\(pane)#\($0)" } ?? pane
+    }
 }
 
 @MainActor
@@ -71,6 +76,10 @@ public final class HerdrPaneMonitor: TerminalPaneFocusProviding {
     private var trackedPID: pid_t?
     private var hostBundleID: String?
     private var hostWindowIsHerdr = false
+    /// The focused tab of a terminal window without herdr.
+    private var plainTerminal: TerminalAgentDetector.Terminal?
+    private var plainTerminalGeneration = 0
+    private let detectorQueue = DispatchQueue(label: "com.velizard.LayoutPilot.terminal-agents", qos: .userInitiated)
     private var session = HerdrSessionState()
     private var stream: HerdrEventStream?
     private var reconnectAttempt = 0
@@ -99,6 +108,8 @@ public final class HerdrPaneMonitor: TerminalPaneFocusProviding {
         windowObserver.stop()
         hostBundleID = nil
         hostWindowIsHerdr = false
+        plainTerminal = nil
+        plainTerminalGeneration += 1
 
         if Self.hostBundleIDs.contains(bundleID), let pid {
             hostBundleID = bundleID
@@ -107,14 +118,38 @@ public final class HerdrPaneMonitor: TerminalPaneFocusProviding {
             }
             hostWindowIsHerdr = isHerdrWindowTitle(Self.focusedWindowTitle(pid: pid))
             connectIfNeeded()
+            refreshPlainTerminal()
         }
         publish()
+    }
+
+    /// Agents set the terminal title when they start and shells when they return, so this runs
+    /// on window changes and needs no polling.
+    private func refreshPlainTerminal() {
+        plainTerminalGeneration += 1
+        guard let hostBundleID, let trackedPID, !hostWindowIsHerdr else {
+            plainTerminal = nil
+            return
+        }
+        let generation = plainTerminalGeneration
+        detectorQueue.async { [weak self] in
+            let terminal = TerminalAgentDetector.focused(
+                among: TerminalAgentDetector.terminals(under: trackedPID),
+                focusedDevice: { TerminalAgentDetector.focusedDevice(bundleID: hostBundleID) }
+            )
+            DispatchQueue.main.async {
+                guard let self, generation == self.plainTerminalGeneration else { return }
+                self.plainTerminal = terminal
+                self.publish()
+            }
+        }
     }
 
     private func refreshHostWindow() {
         guard hostBundleID != nil, let trackedPID else { return }
         hostWindowIsHerdr = isHerdrWindowTitle(Self.focusedWindowTitle(pid: trackedPID))
         connectIfNeeded()
+        refreshPlainTerminal()
         publish()
     }
 
@@ -163,6 +198,12 @@ public final class HerdrPaneMonitor: TerminalPaneFocusProviding {
         var updated: TerminalPaneFocus?
         if let hostBundleID, hostWindowIsHerdr, let pane = session.focusedPane {
             updated = TerminalPaneFocus(hostBundleID: hostBundleID, paneID: pane.paneID, agent: pane.agent)
+        } else if let hostBundleID, !hostWindowIsHerdr, let plainTerminal {
+            updated = TerminalPaneFocus(
+                hostBundleID: hostBundleID,
+                paneID: plainTerminal.name,
+                agent: plainTerminal.agent
+            )
         }
         guard updated != focus else { return }
         focus = updated

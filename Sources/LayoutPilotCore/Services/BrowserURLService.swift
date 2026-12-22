@@ -36,7 +36,9 @@ public enum BrowserURLService {
         if bundleID == "com.apple.Safari" {
             return getSafariURL(window)
         } else if isChromiumOrFirefox(bundleID) {
-            return getChromiumOrFirefoxURL(window)
+            // Zen shortens the address bar to the domain and can hide it; the page itself
+            // always knows its address.
+            return webAreaURL(in: window) ?? getChromiumOrFirefoxURL(window)
         }
         
         return nil
@@ -55,10 +57,15 @@ public enum BrowserURLService {
             return nil
         }
         
+        return runCachedAppleScript(scriptSource)
+    }
+
+    /// Runs one of LayoutPilot's own constant scripts and returns its text result.
+    static func runCachedAppleScript(_ scriptSource: String) -> String? {
         appleScriptExecutionLock.lock()
         defer { appleScriptExecutionLock.unlock() }
 
-        let cacheKey = bundleID as NSString
+        let cacheKey = scriptSource as NSString
         let script: NSAppleScript
         if let cached = appleScriptCache.object(forKey: cacheKey) {
             script = cached
@@ -82,7 +89,8 @@ public enum BrowserURLService {
             "company.thebrowser.Browser", // Arc
             "org.mozilla.firefox",
             "com.microsoft.edgemac",
-            "com.brave.Browser"
+            "com.brave.Browser",
+            "app.zen-browser.zen"
         ])
         return browsers.contains(bundleID)
     }
@@ -108,6 +116,29 @@ public enum BrowserURLService {
         return findAddressBarURL(window)
     }
     
+    /// The address of the first web page inside `element`, without descending into any page.
+    private static func webAreaURL(in element: AXUIElement, depth: Int = 0) -> String? {
+        guard depth <= 30 else { return nil }
+        var roleRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef) == .success else {
+            return nil
+        }
+        if roleRef as? String == "AXWebArea" {
+            var urlRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, kAXURLAttribute as CFString, &urlRef) == .success else {
+                return nil
+            }
+            let url = (urlRef as? URL)?.absoluteString ?? urlRef as? String
+            return url.flatMap { domain(from: $0) == nil ? nil : $0 }
+        }
+        var childrenRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+              let children = childrenRef as? [AXUIElement] else {
+            return nil
+        }
+        return children.lazy.compactMap { webAreaURL(in: $0, depth: depth + 1) }.first
+    }
+
     private static func findAddressBarURL(_ element: AXUIElement, depth: Int = 0) -> String? {
         if depth > 30 { return nil } // Prevent too deep recursion
         

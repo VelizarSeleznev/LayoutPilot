@@ -74,6 +74,68 @@ public enum AXFocusInspector {
         )
     }
 
+    /// Identifies the focused element without reading its contents. With `includesPage`, also
+    /// finds the address of the page around it. Performs IPC, like `focusedElementKind`.
+    nonisolated public static func focusedField(expectedPID: pid_t, includesPage: Bool) -> FocusedField {
+        guard AXIsProcessTrusted() else { return FocusedField() }
+
+        let systemWide = AXUIElementCreateSystemWide()
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(
+            systemWide,
+            kAXFocusedUIElementAttribute as CFString,
+            &focusedRef
+        ) == .success,
+        let focusedRef,
+        CFGetTypeID(focusedRef) == AXUIElementGetTypeID() else {
+            return FocusedField()
+        }
+        let element = focusedRef as! AXUIElement
+        var actualPID: pid_t = 0
+        guard AXUIElementGetPid(element, &actualPID) == .success, actualPID == expectedPID else {
+            return FocusedField()
+        }
+
+        let role = copyString(element, kAXRoleAttribute)
+        let subrole = copyString(element, kAXSubroleAttribute)
+        var field = FocusedField(kind: elementKind(role: role, subrole: subrole), role: role, subrole: subrole)
+        guard includesPage else { return field }
+
+        field.pageURL = pageURL(around: element)
+        if field.kind == .text {
+            field.domIdentifier = copyString(element, "AXDOMIdentifier")
+            field.label = [kAXDescriptionAttribute, kAXTitleAttribute, kAXPlaceholderValueAttribute]
+                .lazy
+                .compactMap { copyString(element, $0) }
+                .first { !$0.isEmpty }
+        }
+        return field
+    }
+
+    /// The address of the outermost page: a sign-in form in a frame belongs to the site shown.
+    nonisolated private static func pageURL(around element: AXUIElement) -> String? {
+        var url: String?
+        var current: AXUIElement? = element
+        for _ in 0..<150 {
+            guard let node = current else { break }
+            let role = copyString(node, kAXRoleAttribute)
+            if role == "AXWebArea" {
+                var urlRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(node, kAXURLAttribute as CFString, &urlRef) == .success {
+                    url = (urlRef as? URL)?.absoluteString ?? urlRef as? String ?? url
+                }
+            } else if role == kAXWindowRole {
+                break
+            }
+            var parentRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(node, kAXParentAttribute as CFString, &parentRef) == .success,
+                  let parentRef,
+                  CFGetTypeID(parentRef) == AXUIElementGetTypeID() else { break }
+            current = (parentRef as! AXUIElement)
+        }
+        return url
+    }
+
     /// Prevents snippets and layout correction from rewriting password input while
     /// allowing globally scoped snippets in every non-secure text field.
     nonisolated public static func focusedElementIsSecureTextField() -> Bool {

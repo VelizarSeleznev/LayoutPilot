@@ -15,7 +15,13 @@ final class LayoutPilotAppState {
     init() {
         self.store = LayoutPilotStore()
         let herdrPaneMonitor = HerdrPaneMonitor()
-        self.engine = LayoutAutomationEngine(store: store, terminalPaneFocusProvider: herdrPaneMonitor)
+        let layoutMemory = LayoutMemory(fileURL: LayoutMemory.defaultFileURL)
+        SmartInputService.shared.layoutMemory = layoutMemory
+        self.engine = LayoutAutomationEngine(
+            store: store,
+            terminalPaneFocusProvider: herdrPaneMonitor,
+            layoutMemory: layoutMemory
+        )
         self.remotePrankPackService = RemotePrankPackService(store: store)
         self.launchAtLoginState = LaunchAtLoginService.currentState()
         store.changeHandler = { [weak self, weak engine] in
@@ -34,6 +40,11 @@ final class LayoutPilotAppState {
         }
         engine.onInputSourceActivated = { sourceID in
             SmartInputService.shared.inputSourceActivatedByAutomation(sourceID)
+        }
+        SmartInputService.shared.onFocusedField = { [weak engine] field, bundleID, requestedAt in
+            Task { @MainActor in
+                engine?.focusedFieldChanged(field, bundleID: bundleID, requestedAt: requestedAt)
+            }
         }
         engine.start()
         Self.syncSmartInputService(with: store.configuration)

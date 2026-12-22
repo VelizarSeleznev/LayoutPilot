@@ -15,6 +15,10 @@ public final class SmartInputService: @unchecked Sendable {
     /// Invoked after an instant Globe press successfully selects a new input source.
     /// The app layer is responsible for hopping to the main actor before showing UI.
     public var onInstantGlobeSwitch: (@Sendable (InputSourceInfo) -> Void)?
+    /// Learns which layout is typed where; set once before `start()`.
+    public var layoutMemory: LayoutMemory?
+    /// The focused field was looked up again. `requestedAt` is when the focus may have moved.
+    public var onFocusedField: (@Sendable (FocusedField, _ bundleID: String, _ requestedAt: Date) -> Void)?
     public var onDictationCommand: (@Sendable (DictationCommand) -> Void)?
 
     private let magicEventTag: Int64 = 0x44414E495348 // "DANISH"
@@ -472,6 +476,9 @@ public final class SmartInputService: @unchecked Sendable {
         _deferredShortTokenConversion = nil
         _lastReplacement = nil
         _erasureWatch = nil
+        physicalSnippets.reset()
+        _fieldProbe = nil
+        _promptIsEmpty = false
         _suggestionsActive = false
         _activeSuggestions = []
         _activeSelectCallback = nil
@@ -479,6 +486,19 @@ public final class SmartInputService: @unchecked Sendable {
 
         recordTraceState("transient_input_state_reset")
         onHideSuggestions?()
+    }
+
+    /// Zen reports no focus change for fields inside a page, so look again after a click or Tab.
+    /// The second look catches pages that move focus themselves.
+    private func refreshBrowserFieldSoon() {
+        let context = inputContextSnapshot()
+        guard layoutMemory != nil, BrowserURLService.isBrowser(bundleID: context.bundleID) else { return }
+        let requestedAt = Date()
+        for delay in [0.08, 0.45] {
+            focusInspectionQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.refreshFocusedElement(expectedPID: context.processIdentifier, requestedAt: requestedAt)
+            }
+        }
     }
 
     private func resetWordAfterPointerClick() {
@@ -490,6 +510,9 @@ public final class SmartInputService: @unchecked Sendable {
         _deferredShortTokenConversion = nil
         _lastReplacement?.isActive = false
         _erasureWatch = nil
+        physicalSnippets.reset()
+        _fieldProbe = nil
+        _promptIsEmpty = false
         lock.unlock()
         if hadWord {
             recordTraceState("word_reset_after_pointer_click")
@@ -639,6 +662,8 @@ public final class SmartInputService: @unchecked Sendable {
         /// Proper prefixes of every lowercased trigger, mapped to the snippets that could still
         /// grow into them, in configuration order.
         var continuations: [String: [TextSnippet]] = [:]
+        /// Triggers that may be recognized by their keys on a Russian layout.
+        var physical: [TextSnippet] = []
     }
 
     private var snippetIndex = SnippetIndex()
@@ -651,6 +676,9 @@ public final class SmartInputService: @unchecked Sendable {
             let normalized = snippet.trigger.lowercased()
             guard !normalized.isEmpty else { continue }
             index.exactMatches[normalized, default: []].append(snippet)
+            if snippet.isEnabled, !snippet.requiresWordBoundary, PhysicalSnippetMatcher.isEligible(snippet.trigger) {
+                index.physical.append(snippet)
+            }
 
             var prefix = ""
             for character in normalized.dropLast() {
@@ -741,6 +769,13 @@ public final class SmartInputService: @unchecked Sendable {
     private var _pendingSyntheticKeyDowns = 0
     private var _lastSyntheticPostAt = Date.distantPast
     private var keyboardTextMaps: [String: KeyboardEventTextMap] = [:]
+    /// Snippet triggers recognized by their keys on a Russian layout. Guarded by `lock`.
+    private var physicalSnippets = PhysicalSnippetMatcher()
+    /// Whether the field was empty when a possible trigger started; `nil` until known.
+    private var _fieldProbe: (id: UUID, isEmpty: Bool?)?
+    /// The last key that mattered was Return, so a chat prompt is empty.
+    private var _promptIsEmpty = false
+    private var _focusedFieldIsEmail = false
 
     private var cachedEnglishLayoutID: String? {
         get {
@@ -922,6 +957,7 @@ public final class SmartInputService: @unchecked Sendable {
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         ) { [weak self] _ in
             self?.resetWordAfterPointerClick()
+            self?.refreshBrowserFieldSoon()
         }
 
         defaultNotificationTokens.append(
@@ -1320,32 +1356,45 @@ public final class SmartInputService: @unchecked Sendable {
 
     private func scheduleFocusedElementRefresh(expectedPID: pid_t?) {
         guard let expectedPID else { return }
+        let requestedAt = Date()
         focusInspectionQueue.async { [weak self] in
-            guard let self else { return }
-            let kind = AXFocusInspector.focusedElementKind(expectedPID: expectedPID)
-            let excluded = Self.isExcludedWindowTitle(Self.focusedWindowTitle(pid: expectedPID))
-            self.lock.lock()
-            var entered = false
-            if self._inputContext.processIdentifier == expectedPID {
-                entered = excluded && !self._inputContext.windowExcludesSmartInput
-                self._inputContext.focusedElementKind = kind
-                self._inputContext.windowExcludesSmartInput = excluded
-            }
-            self.lock.unlock()
-            // Regn is typed in Latin letters: switch to English once on entering its window,
-            // and leave a layout the user picks while inside it alone.
-            if entered {
-                self.activatePreferredUSInputSource()
-                self.recordTraceState("excluded_window_entered", details: ["expectedPID": String(expectedPID)])
-            }
-            self.recordTraceState(
-                "focused_element_classified",
-                details: [
-                    "expectedPID": String(expectedPID),
-                    "focusKind": self.traceFocusKindName(kind),
-                ]
-            )
+            self?.refreshFocusedElement(expectedPID: expectedPID, requestedAt: requestedAt)
         }
+    }
+
+    /// Runs on focusInspectionQueue.
+    private func refreshFocusedElement(expectedPID: pid_t?, requestedAt: Date) {
+        guard let expectedPID, inputContextSnapshot().processIdentifier == expectedPID else { return }
+        let bundleID = inputContextSnapshot().bundleID
+        let isBrowser = BrowserURLService.isBrowser(bundleID: bundleID)
+        let field = AXFocusInspector.focusedField(expectedPID: expectedPID, includesPage: isBrowser)
+        let kind = field.kind
+        let excluded = Self.isExcludedWindowTitle(Self.focusedWindowTitle(pid: expectedPID))
+        self.lock.lock()
+        var entered = false
+        if self._inputContext.processIdentifier == expectedPID {
+            entered = excluded && !self._inputContext.windowExcludesSmartInput
+            self._inputContext.focusedElementKind = kind
+            self._inputContext.windowExcludesSmartInput = excluded
+            self._focusedFieldIsEmail = LayoutContextResolver.isEmailField(field)
+        }
+        self.lock.unlock()
+        // Regn is typed in Latin letters: switch to English once on entering its window,
+        // and leave a layout the user picks while inside it alone.
+        if entered {
+            self.activatePreferredUSInputSource()
+            self.recordTraceState("excluded_window_entered", details: ["expectedPID": String(expectedPID)])
+        }
+        if isBrowser, !excluded {
+            self.onFocusedField?(field, bundleID, requestedAt)
+        }
+        self.recordTraceState(
+            "focused_element_classified",
+            details: [
+                "expectedPID": String(expectedPID),
+                "focusKind": self.traceFocusKindName(kind),
+            ]
+        )
     }
     
     // MARK: - Event tap lifecycle
@@ -1922,6 +1971,13 @@ public final class SmartInputService: @unchecked Sendable {
                 }
             }
             noteErasureWatchBackspace(bundleID: activeBundleID, flags: flags)
+            lock.lock()
+            // What precedes the caret now is unknown.
+            physicalSnippets.reset(atWordStart: false)
+            lock.unlock()
+            if flags.intersection([.maskCommand, .maskAlternate, .maskControl]).isEmpty {
+                layoutMemory?.noteBackspace()
+            }
             let bufferBefore = getBufferToken()
             editedWordTracker.noteBackspace(bufferWasEmpty: bufferBefore.isEmpty)
             removeLastFromBuffer()
@@ -1941,6 +1997,14 @@ public final class SmartInputService: @unchecked Sendable {
         } else if keyCode == 123 || keyCode == 124 || keyCode == 125 || keyCode == 126 || keyCode == 53 || keyCode == 48 || keyCode == 36 {
             traceDecision = "navigation_or_commit_key_reset"
             // Arrow keys (123-126), Escape (53), Tab (48), Return (36)
+            if keyCode == 48 || keyCode == 36 {
+                refreshBrowserFieldSoon()
+            }
+            lock.lock()
+            physicalSnippets.reset()
+            _promptIsEmpty = keyCode == 36
+                && flags.intersection([.maskShift, .maskAlternate, .maskControl]).isEmpty
+            lock.unlock()
             clearErasureWatch()
             resetBuffer()
             resetContextHistory()
@@ -1992,6 +2056,10 @@ public final class SmartInputService: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
 
+        if isHardwareKey, let sourceID = inputContext.inputSourceID, text.first?.isLetter == true {
+            layoutMemory?.noteLetter(layoutID: sourceID)
+        }
+
         guard shouldHandleCurrentContext(inputContext) else {
             traceDecision = "context_not_eligible"
             resetBuffer()
@@ -2026,6 +2094,34 @@ public final class SmartInputService: @unchecked Sendable {
 
         let snippetsAllowed = isTextSnippetsAllowed(for: activeBundleID)
         let bufferToken = getBufferToken()
+
+        if snippetsAllowed,
+           let expansion = physicalSnippetExpansion(
+               text: text, keyCode: keyCode, flags: flags, context: inputContext
+           ) {
+            traceDecision = "consume_physical_snippet_expansion"
+            traceDisposition = "consumed"
+            setDeferredShortTokenConversion(nil)
+            replaceToken(
+                replacing: expansion.replacingToken,
+                with: expansion.replacement,
+                boundary: expansion.boundary
+            )
+            recordReplacementForUndo(
+                mode: "snippet",
+                reason: "expanded text snippet trigger typed on a Russian layout",
+                original: expansion.original,
+                replacement: expansion.replacement,
+                boundary: expansion.boundary,
+                bundleID: activeBundleID,
+                originalLayoutID: inputContext.inputSourceID,
+                targetLayoutID: nil,
+                contextBefore: getContextHistoryWords(),
+                allowsBackspaceUndo: shouldAllowBackspaceUndo(for: expansion.snippet)
+            )
+            editedWordTracker.noteCommittedBoundary(hadWord: true)
+            return nil
+        }
 
         if snippetsAllowed,
            let expansion = snippetExpansion(
@@ -2322,6 +2418,13 @@ public final class SmartInputService: @unchecked Sendable {
                 )
                 
                 if let effectiveTargetLayoutID {
+                    if let sourceID {
+                        layoutMemory?.noteConversion(
+                            letters: replacementOriginal.count,
+                            from: sourceID,
+                            to: effectiveTargetLayoutID
+                        )
+                    }
                     if shouldSwitchLayout(to: effectiveTargetLayoutID, replacement: finalWord) {
                         DispatchQueue.main.async { [weak self] in
                             self?.activateInputSourceAndUpdateCache(
@@ -2726,6 +2829,7 @@ public final class SmartInputService: @unchecked Sendable {
                     selectedSource.sourceID,
                     reason: "instant_globe_layout_activated"
                 )
+                layoutMemory?.noteManualSwitch(to: selectedSource.sourceID)
                 onInstantGlobeSwitch?(selectedSource)
             }
         } catch {
@@ -2738,6 +2842,7 @@ public final class SmartInputService: @unchecked Sendable {
         layoutBeforeDictationTap = nil
         do {
             try SystemInputSourceClient().activateInputSource(withID: previous)
+            layoutMemory?.noteManualSwitch(to: nil)
             updateCachedInputSourceID(previous, reason: "dictation_gesture_reverted_layout")
         } catch {
             logger.error("Dictation gesture could not restore the layout: \(error.localizedDescription, privacy: .public)")
@@ -3014,6 +3119,70 @@ public final class SmartInputService: @unchecked Sendable {
         }
 
         return nil
+    }
+
+    /// A snippet whose trigger keys were pressed while a Russian layout is selected.
+    private func physicalSnippetExpansion(
+        text: String,
+        keyCode: Int64,
+        flags: CGEventFlags,
+        context: InputContextSnapshot
+    ) -> SnippetExpansion? {
+        lock.lock()
+        let promptWasEmpty = _promptIsEmpty
+        _promptIsEmpty = false
+        guard let sourceID = context.inputSourceID,
+              ["com.apple.keylayout.Russian", "com.apple.keylayout.RussianWin"].contains(sourceID),
+              let usMap = keyboardTextMaps["com.apple.keylayout.ABC"] ?? keyboardTextMaps["com.apple.keylayout.US"] else {
+            physicalSnippets.reset(atWordStart: text == " ")
+            lock.unlock()
+            return nil
+        }
+        let snippets = snippetIndex.physical.filter { isSnippetAllowedLocked($0, bundleID: context.bundleID) }
+        let triggers = Dictionary(
+            snippets.map {
+                ($0.trigger, ($0.expansionModeOverride ?? _textSnippetExpansionMode) == .afterSpace)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let probe = _fieldProbe
+        let result = physicalSnippets.handle(
+            text: text,
+            usText: usMap.text(keyCode: keyCode, flags: flags, fallback: text),
+            triggers: triggers,
+            quotesAreUnlikely: { _focusedFieldIsEmail || (probe?.isEmpty ?? false) }
+        )
+        var probeID: UUID?
+        if result == .started {
+            let id = UUID()
+            probeID = id
+            _fieldProbe = (id, promptWasEmpty ? true : nil)
+        }
+        lock.unlock()
+
+        if let probeID, !promptWasEmpty {
+            // Asked on the first key, so the answer is there by the second without waiting for it.
+            focusInspectionQueue.async { [weak self] in
+                guard let before = AXFocusInspector.focusedTextBeforeCaret(maxUTF16Length: 8) else { return }
+                // The first key may or may not have reached the field yet.
+                let isEmpty = before.allSatisfy { $0.isWhitespace || String($0) == text }
+                guard let self else { return }
+                self.lock.lock()
+                if self._fieldProbe?.id == probeID { self._fieldProbe?.isEmpty = isEmpty }
+                self.lock.unlock()
+            }
+        }
+
+        guard case .matched(let match) = result,
+              let snippet = snippets.first(where: { $0.trigger == match.trigger }) else { return nil }
+        return SnippetExpansion(
+            snippet: snippet,
+            original: match.typed,
+            replacement: Self.renderedSnippetReplacement(snippet, original: snippet.trigger),
+            // The key being handled has not reached the field yet.
+            replacingToken: match.boundary.isEmpty ? String(match.typed.dropLast()) : match.typed,
+            boundary: match.boundary
+        )
     }
 
     private func shouldApplySnippet(_ snippet: TextSnippet) -> Bool {
@@ -4279,6 +4448,13 @@ public final class SmartInputService: @unchecked Sendable {
         postText(last.original + (deleteBoundary && restoreBoundary ? last.boundary : ""))
         
         if let originalLayoutID = last.originalLayoutID {
+            if let targetLayoutID = last.targetLayoutID {
+                layoutMemory?.noteConversion(
+                    letters: last.original.count,
+                    from: targetLayoutID,
+                    to: originalLayoutID
+                )
+            }
             DispatchQueue.main.async { [weak self] in
                 self?.activateInputSourceAndUpdateCache(
                     originalLayoutID,
