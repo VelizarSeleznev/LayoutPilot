@@ -134,3 +134,7 @@ Triggers that start with a symbol (`@@`, `@work`) also work by their keys on a R
 A freshly started Zen or Firefox exposes only its window. LayoutPilot sets `AXEnhancedUserInterface`
 on it once per process, after which pages and fields are visible. When testing this, do not query the
 browser with another accessibility tool at the same time: that can wake it too and hide a failure.
+
+When testing with Zen, do not launch `/Applications/Zen.app` with a throwaway profile while the everyday
+Zen is running: the launch installs a pending update under it, which can break its helper processes. Use a
+separate copy of the app with updates disabled.
