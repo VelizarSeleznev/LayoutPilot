@@ -191,6 +191,15 @@ public final class SmartInputLearningStore: @unchecked Sendable {
             sourceLayoutID: sourceLayoutID,
             targetLayoutID: targetLayoutID
         )
+        if mode == "bilingual", isEverydayReplacementLocked(
+            original: original,
+            replacement: replacement,
+            sourceLayoutID: sourceLayoutID,
+            targetLayoutID: targetLayoutID,
+            rejectedCount: state.conversions[key]?.rejectedCount ?? 0
+        ) {
+            return nil
+        }
         if let conversion = state.conversions[key] {
             let rejectedCount = bundleID.flatMap {
                 conversion.rejectedCountsByBundleID?[$0]
@@ -489,6 +498,23 @@ public final class SmartInputLearningStore: @unchecked Sendable {
     /// in another app minutes after it was undone). A word the user types all the time
     /// ("vtyz" -> "меня") needs two: a single Backspace there is usually a typo fix,
     /// and one such undo on 04.12 blocked "меня" for good. Short results keep two.
+    /// "nfr" is "так" for someone who has typed "так" hundreds of times: an undo or two weeks ago
+    /// must not leave it unrepaired for good. Undoing it again and again still does.
+    private func isEverydayReplacementLocked(
+        original: String,
+        replacement: String,
+        sourceLayoutID: String?,
+        targetLayoutID: String?,
+        rejectedCount: Int
+    ) -> Bool {
+        guard rejectedCount < 5 else { return false }
+        func timesTyped(_ word: String, _ layoutID: String?) -> Int {
+            state.acceptedWords[Self.wordKey(word: word, layoutID: layoutID)]?.count ?? 0
+        }
+        let replacementCount = timesTyped(replacement, targetLayoutID)
+        return replacementCount >= 50 && replacementCount >= 20 * timesTyped(original, sourceLayoutID)
+    }
+
     private func rejectedConversionSuppressionCountLocked(
         replacement: String,
         targetLayoutID: String?

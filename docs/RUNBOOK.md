@@ -135,6 +135,13 @@ A freshly started Zen or Firefox exposes only its window. LayoutPilot sets `AXEn
 on it once per process, after which pages and fields are visible. When testing this, do not query the
 browser with another accessibility tool at the same time: that can wake it too and hide a failure.
 
+Letters typed in Spotlight (after ⌘Space, until Return, Escape, a click or another app) are not counted
+for the app behind it.
+
+An undone conversion stays off, except when its result is a word the user has typed at least 50 times and
+20 times as often as the original ("nfr" → "так"); five undos turn that off too. Short words in a row
+("b z yt") wait together for the word that confirms the layout.
+
 When testing with Zen, do not launch `/Applications/Zen.app` with a throwaway profile while the everyday
 Zen is running: the launch installs a pending update under it, which can break its helper processes. Use a
 separate copy of the app with updates disabled.

@@ -149,6 +149,14 @@ public final class SmartInputService: @unchecked Sendable {
             words[words.count - 1] = replacement
         }
 
+        /// Several words at once, both given as text with whitespace between the words.
+        func replaceLastWords(_ expected: String, with replacement: String) {
+            let old = expected.split(whereSeparator: \.isWhitespace).map(String.init)
+            let new = replacement.split(whereSeparator: \.isWhitespace).map(String.init)
+            guard !old.isEmpty, old.count == new.count, Array(words.suffix(old.count)) == old else { return }
+            words.replaceSubrange((words.count - old.count)..., with: new)
+        }
+
         func replaceLast(with word: String) {
             guard !words.isEmpty else {
                 append(word)
@@ -356,7 +364,7 @@ public final class SmartInputService: @unchecked Sendable {
 
     private func replaceLastContextWord(_ expectedWord: String, with replacement: String) {
         lock.lock(); defer { lock.unlock() }
-        contextHistory.replaceLast(expectedWord, with: replacement)
+        contextHistory.replaceLastWords(expectedWord, with: replacement)
     }
 
     private func getLastReplacement() -> LastReplacementInfo? {
@@ -956,6 +964,7 @@ public final class SmartInputService: @unchecked Sendable {
         mouseDownMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         ) { [weak self] _ in
+            self?.layoutMemory?.resume()
             self?.resetWordAfterPointerClick()
             self?.refreshBrowserFieldSoon()
         }
@@ -1784,6 +1793,7 @@ public final class SmartInputService: @unchecked Sendable {
 
         if shouldForceUSForSpotlight(keyCode: keyCode, flags: flags) {
             traceDecision = "force_us_for_spotlight"
+            layoutMemory?.pause()
             activatePreferredUSInputSource()
             resetBuffer()
             resetContextHistory()
@@ -1795,6 +1805,11 @@ public final class SmartInputService: @unchecked Sendable {
                 onHideSuggestions?()
             }
             return Unmanaged.passUnretained(event)
+        }
+
+        if [36, 53, 76].contains(keyCode) {
+            // Return and Escape close Spotlight.
+            layoutMemory?.resume()
         }
 
         if shouldForceUSForBrowserNewTab(keyCode: keyCode, flags: flags, bundleID: activeBundleID) {
@@ -2523,11 +2538,14 @@ public final class SmartInputService: @unchecked Sendable {
                smartBilingualEnabled,
                isBilingualAllowed,
                let sourceID {
-                setDeferredShortTokenConversion(deferredShortTokenConversion(
-                    for: originalToken,
-                    separator: text,
-                    sourceLayoutID: sourceID,
-                    bundleID: activeBundleID
+                setDeferredShortTokenConversion(chained(
+                    deferredShortToken,
+                    with: deferredShortTokenConversion(
+                        for: originalToken,
+                        separator: text,
+                        sourceLayoutID: sourceID,
+                        bundleID: activeBundleID
+                    )
                 ))
             } else {
                 setDeferredShortTokenConversion(nil)
@@ -4066,13 +4084,14 @@ public final class SmartInputService: @unchecked Sendable {
         followingReplacement: String,
         followingTargetLayoutID: String?
     ) -> ContextualPhraseConversion? {
-        guard let candidate = deferredShortTokenConversion(
-            for: precedingToken,
-            separator: separator,
-            sourceLayoutID: precedingSourceLayoutID
-        ) else {
-            return nil
+        let candidate = precedingToken.split(separator: " ").reduce(nil) { previous, token in
+            chained(previous, with: deferredShortTokenConversion(
+                for: String(token),
+                separator: separator,
+                sourceLayoutID: precedingSourceLayoutID
+            ))
         }
+        guard let candidate else { return nil }
 
         return contextualPhraseConversion(
             candidate: candidate,
@@ -4127,6 +4146,31 @@ public final class SmartInputService: @unchecked Sendable {
             replacement: replacement,
             precedingReplacement: candidate.replacement,
             targetLayoutID: candidate.targetLayoutID
+        )
+    }
+
+    /// Short words in a row ("b z yt", "и я не") wait together for the word that confirms them.
+    private func chained(
+        _ previous: DeferredShortTokenConversion?,
+        with next: DeferredShortTokenConversion?
+    ) -> DeferredShortTokenConversion? {
+        guard let previous, let next,
+              previous.sourceLayoutID == next.sourceLayoutID,
+              previous.targetLanguage == next.targetLanguage else { return next }
+        let words = previous.original.split(whereSeparator: \.isWhitespace).map(String.init)
+        // A real word in the typed language ends the run: only the nearest one is in doubt then.
+        guard words.count < 4, let last = words.last,
+              !(next.targetLanguage == .russian ? isValidEnglishWord(last) : isValidRussianWord(last)) else {
+            return next
+        }
+        return DeferredShortTokenConversion(
+            original: previous.original + previous.separator + next.original,
+            replacement: previous.replacement + previous.separator + next.replacement,
+            separator: next.separator,
+            sourceLayoutID: next.sourceLayoutID,
+            bundleID: next.bundleID,
+            targetLayoutID: next.targetLayoutID,
+            targetLanguage: next.targetLanguage
         )
     }
 

@@ -69,6 +69,8 @@ public final class LayoutMemory: @unchecked Sendable {
     private var lastLetterLayout: String?
     private var manualSwitch: ManualSwitch?
     private var saveScheduled = false
+    /// Spotlight is open over the active context: typing there says nothing about it.
+    private var isPaused = false
 
     public static var defaultFileURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -96,6 +98,19 @@ public final class LayoutMemory: @unchecked Sendable {
         guard self.context != context else { return }
         self.context = context
         lastLetterLayout = nil
+        isPaused = false
+    }
+
+    /// Typing goes to a panel over the active context until `resume` or until the context changes.
+    public func pause() {
+        lock.lock(); defer { lock.unlock() }
+        isPaused = true
+        lastLetterLayout = nil
+    }
+
+    public func resume() {
+        lock.lock(); defer { lock.unlock() }
+        isPaused = false
     }
 
     public func hasTyped(since date: Date) -> Bool {
@@ -107,6 +122,7 @@ public final class LayoutMemory: @unchecked Sendable {
 
     public func noteLetter(layoutID: String, now: Date = Date()) {
         lock.lock(); defer { lock.unlock() }
+        guard !isPaused else { return }
         lastLetterAt = now
         lastLetterLayout = layoutID
         add(1, layoutID: layoutID, now: now)
@@ -122,7 +138,7 @@ public final class LayoutMemory: @unchecked Sendable {
     /// Smart input turned `letters` typed on one layout into the other one, or undid that.
     public func noteConversion(letters: Int, from sourceID: String, to targetID: String, now: Date = Date()) {
         lock.lock(); defer { lock.unlock() }
-        guard sourceID != targetID else { return }
+        guard !isPaused, sourceID != targetID else { return }
         add(-Double(letters), layoutID: sourceID, now: now)
         add(Double(letters), layoutID: targetID, now: now)
         lastLetterLayout = targetID
@@ -132,6 +148,7 @@ public final class LayoutMemory: @unchecked Sendable {
     /// `nil` takes the last switch back.
     public func noteManualSwitch(to layoutID: String?, now: Date = Date()) {
         lock.lock(); defer { lock.unlock() }
+        guard !isPaused else { return }
         manualSwitch = layoutID.map { ManualSwitch(context: context, layoutID: $0, at: now) }
     }
 

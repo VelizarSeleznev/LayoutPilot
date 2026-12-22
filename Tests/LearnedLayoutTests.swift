@@ -73,6 +73,18 @@ final class LayoutMemoryTests: XCTestCase {
         XCTAssertEqual(memory.choice(for: comment, now: later.addingTimeInterval(2)), .layout(abc))
     }
 
+    func testTypingInSpotlightDoesNotCountForTheAppBehindIt() {
+        let memory = LayoutMemory(fileURL: nil)
+        memory.enter(chat)
+        type(20, russian, into: memory)
+        memory.pause()
+        type(5, "com.apple.keylayout.ABC", into: memory)
+        XCTAssertEqual(memory.choice(for: chat, now: start), .layout(russian))
+        memory.resume()
+        type(5, "com.apple.keylayout.ABC", into: memory)
+        XCTAssertEqual(memory.choice(for: chat, now: start), .layout("com.apple.keylayout.ABC"))
+    }
+
     func testSurvivesRestart() throws {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString).appendingPathComponent("memory.json")

@@ -80,6 +80,51 @@ final class ContextualShortWordTests: XCTestCase {
         XCTAssertEqual(conversion?.precedingReplacement, "а")
     }
 
+    private func makeStore() -> SmartInputLearningStore {
+        SmartInputLearningStore(fileURL: FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+            .appendingPathComponent("smart-input-learning.json"))
+    }
+
+    func testSeveralShortWordsInARowAreRecoveredTogether() {
+        let service = SmartInputService(learningStore: makeStore())
+        func phrase(_ preceding: String, _ following: String, _ replacement: String) -> String? {
+            service.contextualPhraseConversion(
+                precedingToken: preceding,
+                separator: " ",
+                precedingSourceLayoutID: "com.apple.keylayout.US",
+                followingOriginal: following,
+                followingReplacement: replacement,
+                followingTargetLayoutID: "com.apple.keylayout.RussianWin"
+            )?.replacement
+        }
+        XCTAssertEqual(phrase("B nfr", ";t", "же"), "И так же")
+        XCTAssertEqual(phrase("b z", "yt", "не"), "и я не")
+    }
+
+    func testAnOldUndoDoesNotBlockAnEverydayWord() {
+        let store = makeStore()
+        let service = SmartInputService(learningStore: store)
+        let us = "com.apple.keylayout.US", russian = "com.apple.keylayout.RussianWin", app = "com.example.Chat"
+        func undo(_ original: String, _ replacement: String) {
+            store.recordRejectedConversion(
+                mode: "bilingual", original: original, replacement: replacement,
+                sourceLayoutID: us, targetLayoutID: russian, bundleID: app
+            )
+        }
+        func converted(_ token: String) -> String? {
+            service.checkBilingualConversion(for: token, sourceLayoutID: us, contextWords: [])?.replacement
+        }
+
+        undo("nfr", "так")
+        undo("nfr", "так")
+        XCTAssertNil(converted("nfr"))
+        for _ in 0..<60 { _ = store.recordAcceptedWord("так", layoutID: russian, bundleID: app) }
+        XCTAssertEqual(converted("nfr"), "так")
+        for _ in 0..<3 { undo("nfr", "так") }
+        XCTAssertNil(converted("nfr"), "undoing it again and again still wins")
+    }
+
     func testValidEnglishSingleLetterIsNotRewrittenByRussianFollowingWord() throws {
         let storeURL = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString)
